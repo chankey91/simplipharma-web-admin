@@ -60,6 +60,7 @@ import {
   LocalOffer,
   Percent,
   UploadFile,
+  Speed,
 } from '@mui/icons-material';
 import { auth, getUserProfile, logout } from '../services/firebase';
 import { BrandLogo } from './BrandLogo';
@@ -105,6 +106,7 @@ const MENU_SECTIONS: MenuSection[] = [
       { text: 'Inventory', icon: <Inventory />, path: '/inventory' },
       { text: 'NRX register', icon: <Medication />, path: '/nrx-register' },
       { text: 'Purchase invoices', icon: <Receipt />, path: '/purchases' },
+      { text: 'Purchase KPIs', icon: <Speed />, path: '/purchases/kpis' },
       { text: 'Purchase short list', icon: <ReportProblem />, path: '/purchases/short-list' },
       { text: 'Purchase order drafts', icon: <UploadFile />, path: '/purchases/order-drafts' },
       { text: 'Vendors', icon: <Business />, path: '/vendors' },

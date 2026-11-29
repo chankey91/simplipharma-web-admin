@@ -59,6 +59,7 @@ import { IncidentsPage } from './pages/Incidents';
 import { HomeFeedPage } from './pages/HomeFeed';
 import { RetailerAppPage } from './pages/RetailerApp';
 import { PurchaseListsPage } from './pages/PurchaseLists';
+import { PurchaseKpisPage } from './pages/PurchaseKpis';
 import { LiveStocksPage } from './pages/LiveStocks';
 import { PurchaseReturnsPage } from './pages/PurchaseReturns';
 import { CreatePurchaseReturnPage } from './pages/CreatePurchaseReturn';
@@ -154,6 +155,7 @@ const router = createBrowserRouter([
   { path: '/purchases/ingest', element: withLayout(<PurchaseInvoiceIngestPage />) },
   { path: '/purchases/ingest/:draftId', element: withLayout(<PurchaseInvoiceIngestPage />) },
   { path: '/purchases/short-list', element: withLayout(<PurchaseShortListPage />) },
+  { path: '/purchases/kpis', element: withLayout(<PurchaseKpisPage />) },
   { path: '/purchases/order-drafts', element: withLayout(<PurchaseOrderDraftsPage />) },
   { path: '/purchases/:invoiceId/edit', element: withLayout(<CreatePurchaseInvoicePage />) },
   { path: '/purchases/:invoiceId', element: withLayout(<PurchaseInvoiceDetailsPage />) },

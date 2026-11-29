@@ -83,6 +83,37 @@ const parseDoc = (d: any): OrderReturnRequest => {
   } as OrderReturnRequest;
 };
 
+export const getOrderReturnRequestsInRange = async (
+  startMs: number,
+  endMs?: number
+): Promise<OrderReturnRequest[]> => {
+  const col = collection(db, 'order_return_requests');
+  const start = Timestamp.fromMillis(startMs);
+  try {
+    const q =
+      endMs != null
+        ? query(
+            col,
+            where('createdAt', '>=', start),
+            where('createdAt', '<', Timestamp.fromMillis(endMs)),
+            orderBy('createdAt', 'desc')
+          )
+        : query(col, where('createdAt', '>=', start), orderBy('createdAt', 'desc'));
+    const snapshot = await getDocs(q);
+    return snapshot.docs.map((d) => parseDoc(d));
+  } catch (error) {
+    console.warn('getOrderReturnRequestsInRange fallback:', error);
+    const all = await getOrderReturnRequests('all');
+    return all.filter((request) => {
+      const created = request.createdAt instanceof Date ? request.createdAt : new Date(request.createdAt);
+      const t = created.getTime();
+      if (Number.isNaN(t)) return false;
+      if (endMs != null) return t >= startMs && t < endMs;
+      return t >= startMs;
+    });
+  }
+};
+
 export const getOrderReturnRequests = async (
   status?: OrderReturnStatus | 'all'
 ): Promise<OrderReturnRequest[]> => {
