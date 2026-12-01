@@ -1,7 +1,8 @@
 /**
  * Rank a medicine against the current live-stock repository.
  * A file that lists the product is included even when the quantity is 0.
- * P1 is the best discount. Stock quantity breaks a tie.
+ * P1 is the lowest purchase-preference number that lists the product.
+ * Vendors with no preference follow, ranked by discount, then stock quantity.
  */
 import * as admin from 'firebase-admin';
 import { exportLiveStockHits } from './liveStockTypesense';
@@ -18,6 +19,8 @@ export type LiveStockOffer = {
   discountPercentage: number | null;
   scheme: string;
   uploadedAtMs: number;
+  /** 1 is the first vendor to buy from. Null means no purchase preference. */
+  preference: number | null;
 };
 
 export type RankedDeal = {
@@ -31,6 +34,7 @@ export type RankedDeal = {
   effectiveRate: number | null;
   scheme: string;
   coversNeed: boolean;
+  preference: number | null;
 };
 
 const STOP = new Set([
@@ -110,18 +114,59 @@ export function effectivePurchaseRate(
   return Math.round(unit * 100) / 100;
 }
 
-let offerCache: { at: number; offers: LiveStockOffer[] } | null = null;
+type CachedOffer = Omit<LiveStockOffer, 'preference'>;
+
+let offerCache: { at: number; offers: CachedOffer[] } | null = null;
+
+function preferenceRank(value: number | null | undefined): number {
+  if (value == null || !Number.isFinite(value) || value < 1) return Number.POSITIVE_INFINITY;
+  return Math.floor(value);
+}
+
+async function loadVendorPreferences(
+  db: admin.firestore.Firestore,
+  vendorIds: string[]
+): Promise<Map<string, number>> {
+  const prefs = new Map<string, number>();
+  const unique = [...new Set(vendorIds.map((id) => id.trim()).filter(Boolean))];
+  for (let i = 0; i < unique.length; i += 50) {
+    const refs = unique.slice(i, i + 50).map((id) => db.collection('vendors').doc(id));
+    const snaps = await db.getAll(...refs);
+    for (const snap of snaps) {
+      if (!snap.exists) continue;
+      const rank = preferenceRank(snap.get('liveStockPreference'));
+      if (Number.isFinite(rank)) prefs.set(snap.id, rank);
+    }
+  }
+  return prefs;
+}
+
+async function withPreferences(
+  db: admin.firestore.Firestore,
+  offers: CachedOffer[]
+): Promise<LiveStockOffer[]> {
+  const prefs = await loadVendorPreferences(
+    db,
+    offers.map((row) => row.vendorId)
+  );
+  return offers.map((row) => ({
+    ...row,
+    preference: prefs.get(row.vendorId) ?? null,
+  }));
+}
 
 export async function loadLiveStockOffers(
   db: admin.firestore.Firestore
 ): Promise<LiveStockOffer[]> {
-  if (offerCache && Date.now() - offerCache.at < 60_000) return offerCache.offers;
+  if (offerCache && Date.now() - offerCache.at < 60_000) {
+    return withPreferences(db, offerCache.offers);
+  }
   const [hits, readySnap] = await Promise.all([
     exportLiveStockHits(),
     db.collection('liveStockUploads').where('status', '==', 'ready').select('rowCount').get(),
   ]);
   const readyUploadIds = new Set(readySnap.docs.map((doc) => doc.id));
-  const rows: LiveStockOffer[] = [];
+  const rows: CachedOffer[] = [];
   for (const hit of hits) {
     if (!readyUploadIds.has(hit.uploadId)) continue;
     rows.push({
@@ -146,7 +191,7 @@ export async function loadLiveStockOffers(
   }
   const current = rows.filter((row) => row.uploadedAtMs === (latest.get(row.vendorId) ?? 0));
   offerCache = { at: Date.now(), offers: current };
-  return current;
+  return withPreferences(db, current);
 }
 
 export function rankDeals(
@@ -173,6 +218,7 @@ export function rankDeals(
     effectiveRate: offer.effectiveRate,
     scheme: offer.scheme,
     coversNeed: offer.stockQty >= Math.max(1, needQty),
+    preference: offer.preference,
   }));
 }
 
@@ -191,6 +237,9 @@ function betterOffer(next: LiveStockOffer, current: LiveStockOffer): boolean {
 }
 
 function compareOffers(a: LiveStockOffer, b: LiveStockOffer): number {
+  const preferenceA = preferenceRank(a.preference);
+  const preferenceB = preferenceRank(b.preference);
+  if (preferenceA !== preferenceB) return preferenceA - preferenceB;
   const discountA = discountPercent(a);
   const discountB = discountPercent(b);
   if (discountA !== discountB) return discountB - discountA;

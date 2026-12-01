@@ -52,6 +52,7 @@ export interface PurchaseListItem {
     effectiveRate?: number | null;
     scheme?: string;
     coversNeed?: boolean;
+    preference?: number | null;
   }>;
   remark?: string;
   updatedBy?: string;

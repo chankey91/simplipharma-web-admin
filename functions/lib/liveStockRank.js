@@ -79,10 +79,39 @@ function effectivePurchaseRate(rate, schemePaidQty, schemeFreeQty, discountPerce
     return Math.round(unit * 100) / 100;
 }
 let offerCache = null;
+function preferenceRank(value) {
+    if (value == null || !Number.isFinite(value) || value < 1)
+        return Number.POSITIVE_INFINITY;
+    return Math.floor(value);
+}
+async function loadVendorPreferences(db, vendorIds) {
+    const prefs = new Map();
+    const unique = [...new Set(vendorIds.map((id) => id.trim()).filter(Boolean))];
+    for (let i = 0; i < unique.length; i += 50) {
+        const refs = unique.slice(i, i + 50).map((id) => db.collection('vendors').doc(id));
+        const snaps = await db.getAll(...refs);
+        for (const snap of snaps) {
+            if (!snap.exists)
+                continue;
+            const rank = preferenceRank(snap.get('liveStockPreference'));
+            if (Number.isFinite(rank))
+                prefs.set(snap.id, rank);
+        }
+    }
+    return prefs;
+}
+async function withPreferences(db, offers) {
+    const prefs = await loadVendorPreferences(db, offers.map((row) => row.vendorId));
+    return offers.map((row) => {
+        var _a;
+        return (Object.assign(Object.assign({}, row), { preference: (_a = prefs.get(row.vendorId)) !== null && _a !== void 0 ? _a : null }));
+    });
+}
 async function loadLiveStockOffers(db) {
     var _a;
-    if (offerCache && Date.now() - offerCache.at < 60000)
-        return offerCache.offers;
+    if (offerCache && Date.now() - offerCache.at < 60000) {
+        return withPreferences(db, offerCache.offers);
+    }
     const [hits, readySnap] = await Promise.all([
         (0, liveStockTypesense_1.exportLiveStockHits)(),
         db.collection('liveStockUploads').where('status', '==', 'ready').select('rowCount').get(),
@@ -114,7 +143,7 @@ async function loadLiveStockOffers(db) {
     }
     const current = rows.filter((row) => { var _a; return row.uploadedAtMs === ((_a = latest.get(row.vendorId)) !== null && _a !== void 0 ? _a : 0); });
     offerCache = { at: Date.now(), offers: current };
-    return current;
+    return withPreferences(db, current);
 }
 function rankDeals(productName, needQty, offers) {
     const matched = offers.filter((offer) => sameProduct(productName, offer.productName));
@@ -137,6 +166,7 @@ function rankDeals(productName, needQty, offers) {
         effectiveRate: offer.effectiveRate,
         scheme: offer.scheme,
         coversNeed: offer.stockQty >= Math.max(1, needQty),
+        preference: offer.preference,
     }));
 }
 function discountPercent(offer) {
@@ -153,6 +183,10 @@ function betterOffer(next, current) {
     return compareOffers(next, current) < 0;
 }
 function compareOffers(a, b) {
+    const preferenceA = preferenceRank(a.preference);
+    const preferenceB = preferenceRank(b.preference);
+    if (preferenceA !== preferenceB)
+        return preferenceA - preferenceB;
     const discountA = discountPercent(a);
     const discountB = discountPercent(b);
     if (discountA !== discountB)

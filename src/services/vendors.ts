@@ -1,4 +1,4 @@
-import { collection, getDocs, doc, updateDoc, setDoc, query, where, Timestamp, serverTimestamp, db, getDoc } from './firebase';
+import { collection, getDocs, doc, updateDoc, setDoc, query, where, Timestamp, serverTimestamp, db, getDoc, writeBatch, deleteField } from './firebase';
 import { getFunctions, httpsCallable } from 'firebase/functions';
 import { Vendor } from '../types';
 import { functions } from './firebase';
@@ -392,4 +392,23 @@ export const updateVendor = async (vendorId: string, vendorData: Partial<Vendor>
 export const toggleVendorStatus = async (vendorId: string, isActive: boolean) => {
   await updateVendor(vendorId, { isActive });
 };
+
+/** Save purchase preference ranks. A null preference clears the vendor's rank. */
+export async function saveLiveStockPreferences(
+  updates: Array<{ vendorId: string; preference: number | null }>
+): Promise<void> {
+  const chunkSize = 400;
+  for (let i = 0; i < updates.length; i += chunkSize) {
+    const batch = writeBatch(db);
+    for (const row of updates.slice(i, i + chunkSize)) {
+      const vendorRef = doc(db, 'vendors', row.vendorId);
+      if (row.preference == null) {
+        batch.update(vendorRef, { liveStockPreference: deleteField() });
+      } else {
+        batch.update(vendorRef, { liveStockPreference: row.preference });
+      }
+    }
+    await batch.commit();
+  }
+}
 

@@ -587,6 +587,7 @@ export const rankLiveStockNames = ff
             discount: priced.discount,
             stockQty: deal.stockQty,
             discountKnown: priced.known,
+            preference: deal.preference,
           };
         }),
       })),
