@@ -17,7 +17,8 @@ import {
 } from '@mui/material';
 import { Add, UploadFile } from '@mui/icons-material';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { getAllVendors } from '../services/vendors';
+import { getAllVendors, saveLiveStockPreferences } from '../services/vendors';
+import { preferenceSortKey } from '../utils/vendorLastPurchase';
 import {
   deleteLiveStockUpload,
   searchLiveStockOffers,
@@ -48,6 +49,9 @@ export const LiveStocksPage: React.FC = () => {
   const [filter, setFilter] = useState('');
   const [debouncedFilter, setDebouncedFilter] = useState('');
   const [addVendorOpen, setAddVendorOpen] = useState(false);
+  const [preferenceDraft, setPreferenceDraft] = useState<Record<string, string>>({});
+  const [preferenceEditing, setPreferenceEditing] = useState(false);
+  const [savingPreferences, setSavingPreferences] = useState(false);
 
   const vendorsQuery = useQuery({ queryKey: ['vendors'], queryFn: getAllVendors });
   const uploadsQuery = useQuery({ queryKey: ['liveStockUploads'], queryFn: listLiveStockUploads });
@@ -66,6 +70,40 @@ export const LiveStocksPage: React.FC = () => {
     () => (vendorsQuery.data || []).filter((vendor) => vendor.isActive !== false),
     [vendorsQuery.data]
   );
+  const preferenceRows = useMemo(() => {
+    const byId = new Map<string, { vendorId: string; vendorName: string; saved: number | null }>();
+    for (const upload of uploadsQuery.data || []) {
+      if (!upload.vendorId || byId.has(upload.vendorId)) continue;
+      const vendor = (vendorsQuery.data || []).find((item) => item.id === upload.vendorId);
+      const saved = vendor?.liveStockPreference;
+      byId.set(upload.vendorId, {
+        vendorId: upload.vendorId,
+        vendorName: vendor?.vendorName || upload.vendorName,
+        saved: saved != null && saved >= 1 ? Math.floor(saved) : null,
+      });
+    }
+    for (const vendor of vendorsQuery.data || []) {
+      if (byId.has(vendor.id) || vendor.liveStockPreference == null || vendor.liveStockPreference < 1) continue;
+      byId.set(vendor.id, {
+        vendorId: vendor.id,
+        vendorName: vendor.vendorName,
+        saved: Math.floor(vendor.liveStockPreference),
+      });
+    }
+    return [...byId.values()].sort((a, b) => {
+      const rank = preferenceSortKey(a.saved) - preferenceSortKey(b.saved);
+      if (rank !== 0) return rank;
+      return a.vendorName.localeCompare(b.vendorName);
+    });
+  }, [uploadsQuery.data, vendorsQuery.data]);
+  const preferenceSignature = preferenceRows.map((row) => `${row.vendorId}:${row.saved ?? ''}`).join('|');
+
+  useEffect(() => {
+    if (preferenceEditing) return;
+    const next: Record<string, string> = {};
+    for (const row of preferenceRows) next[row.vendorId] = row.saved != null ? String(row.saved) : '';
+    setPreferenceDraft(next);
+  }, [preferenceSignature, preferenceEditing, preferenceRows]);
   const selectedVendor = vendors.find((vendor) => vendor.id === vendorId) || null;
 
   const visibleOffers = offersQuery.data?.offers || [];
@@ -127,6 +165,52 @@ export const LiveStocksPage: React.FC = () => {
     }
   };
 
+  const savePreferences = async () => {
+    const used = new Map<number, string>();
+    const updates: Array<{ vendorId: string; preference: number | null }> = [];
+    for (const row of preferenceRows) {
+      const raw = (preferenceDraft[row.vendorId] ?? '').trim();
+      let next: number | null = null;
+      if (raw) {
+        if (!/^\d+$/.test(raw) || Number(raw) < 1) {
+          await alert(`${row.vendorName}: enter a whole number from 1 upward, or leave the rank blank.`, {
+            severity: 'warning',
+          });
+          return;
+        }
+        next = Number(raw);
+        const other = used.get(next);
+        if (other) {
+          await alert(`Preference ${next} is assigned to both ${other} and ${row.vendorName}. Each number can belong to only one vendor.`, {
+            severity: 'warning',
+          });
+          return;
+        }
+        used.set(next, row.vendorName);
+      }
+      if (next !== row.saved) updates.push({ vendorId: row.vendorId, preference: next });
+    }
+    if (updates.length === 0) {
+      setPreferenceEditing(false);
+      await alert('Purchase preference is already saved.', { severity: 'info' });
+      return;
+    }
+    setSavingPreferences(true);
+    try {
+      await saveLiveStockPreferences(updates);
+      await queryClient.invalidateQueries({ queryKey: ['vendors'] });
+      setPreferenceEditing(false);
+      await alert('Purchase preference saved. New purchase lists and summaries use this order.', {
+        severity: 'success',
+      });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Could not save purchase preference';
+      await alert(message, { severity: 'error' });
+    } finally {
+      setSavingPreferences(false);
+    }
+  };
+
   if (vendorsQuery.isLoading || uploadsQuery.isLoading) return <Loading message="Loading live stock..." />;
 
   return (
@@ -136,7 +220,8 @@ export const LiveStocksPage: React.FC = () => {
       </Typography>
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
         Upload each vendor&apos;s stock file. The latest file replaces that vendor&apos;s previous
-        stock. Purchase suggestions rank P1 through P5 by discount first, then by stock quantity.
+        stock. P1 is the lowest preference number whose file lists the product. Vendors
+        with no preference follow, ranked by discount, then by stock quantity.
       </Typography>
 
       <Paper sx={{ p: 2, mb: 2 }}>
@@ -177,56 +262,83 @@ export const LiveStocksPage: React.FC = () => {
         ) : null}
       </Paper>
 
-      <TableContainer component={Paper} sx={{ mb: 2 }}>
-        <Table size="small">
-          <TableHead>
-            <TableRow>
-              <TableCell>Vendor</TableCell>
-              <TableCell>File</TableCell>
-              <TableCell>Rows</TableCell>
-              <TableCell>Status</TableCell>
-              <TableCell />
-            </TableRow>
-          </TableHead>
-          <TableBody>
-            {(uploadsQuery.data || []).length === 0 ? (
+      <Paper sx={{ mb: 2 }}>
+        <Box sx={{ display: 'flex', justifyContent: 'flex-end', px: 2, pt: 1.5, pb: 1 }}>
+          <Button
+            variant="contained"
+            disabled={savingPreferences || (uploadsQuery.data || []).length === 0}
+            onClick={() => void savePreferences()}
+          >
+            {savingPreferences ? 'Saving…' : 'Save preference'}
+          </Button>
+        </Box>
+        <TableContainer>
+          <Table size="small">
+            <TableHead>
               <TableRow>
-                <TableCell colSpan={5}>No stock files loaded yet.</TableCell>
+                <TableCell>Vendor</TableCell>
+                <TableCell>Preference</TableCell>
+                <TableCell>File</TableCell>
+                <TableCell>Rows</TableCell>
+                <TableCell>Status</TableCell>
+                <TableCell />
               </TableRow>
-            ) : (
-              (uploadsQuery.data || []).map((upload) => (
-                <TableRow key={upload.id} selected={selected?.id === upload.id} hover>
-                  <TableCell>{upload.vendorName}</TableCell>
-                  <TableCell>{upload.fileName}</TableCell>
-                  <TableCell>{upload.rowCount ?? '—'}</TableCell>
-                  <TableCell>
-                    <Chip size="small" label={upload.status} color={statusColor(upload.status)} />
-                    {upload.error ? (
-                      <Typography variant="caption" display="block" color="error">
-                        {upload.error}
-                      </Typography>
-                    ) : null}
-                  </TableCell>
-                  <TableCell align="right">
-                    <Button size="small" onClick={() => setSelected(upload)} disabled={upload.status !== 'ready'}>
-                      View
-                    </Button>
-                    <Button
-                      size="small"
-                      color="error"
-                      sx={{ ml: 1 }}
-                      disabled={Boolean(deletingId)}
-                      onClick={() => void removeUpload(upload)}
-                    >
-                      {deletingId === upload.id ? 'Deleting…' : 'Delete'}
-                    </Button>
-                  </TableCell>
+            </TableHead>
+            <TableBody>
+              {(uploadsQuery.data || []).length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={6}>No stock files loaded yet.</TableCell>
                 </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-      </TableContainer>
+              ) : (
+                (uploadsQuery.data || []).map((upload) => (
+                  <TableRow key={upload.id} selected={selected?.id === upload.id} hover>
+                    <TableCell>{upload.vendorName}</TableCell>
+                    <TableCell>
+                      <TextField
+                        size="small"
+                        type="number"
+                        value={preferenceDraft[upload.vendorId] ?? ''}
+                        placeholder="—"
+                        inputProps={{ min: 1, step: 1, 'aria-label': `Preference for ${upload.vendorName}` }}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setPreferenceEditing(true);
+                          setPreferenceDraft((prev) => ({ ...prev, [upload.vendorId]: value }));
+                        }}
+                        sx={{ width: 88 }}
+                      />
+                    </TableCell>
+                    <TableCell>{upload.fileName}</TableCell>
+                    <TableCell>{upload.rowCount ?? '—'}</TableCell>
+                    <TableCell>
+                      <Chip size="small" label={upload.status} color={statusColor(upload.status)} />
+                      {upload.error ? (
+                        <Typography variant="caption" display="block" color="error">
+                          {upload.error}
+                        </Typography>
+                      ) : null}
+                    </TableCell>
+                    <TableCell align="right">
+                      <Button size="small" onClick={() => setSelected(upload)} disabled={upload.status !== 'ready'}>
+                        View
+                      </Button>
+                      <Button
+                        size="small"
+                        color="error"
+                        sx={{ ml: 1 }}
+                        disabled={Boolean(deletingId)}
+                        onClick={() => void removeUpload(upload)}
+                      >
+                        {deletingId === upload.id ? 'Deleting…' : 'Delete'}
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      </Paper>
 
       {selected ? (
         <Paper sx={{ p: 2 }}>

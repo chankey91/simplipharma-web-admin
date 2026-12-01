@@ -312,7 +312,13 @@ export const purchaseListSummaryFacts = ff
     ].slice(0, 400);
     let live: Array<{
       name: string;
-      vendors: Array<{ vendorName: string; discount: number; stockQty: number; discountKnown: boolean }>;
+      vendors: Array<{
+        vendorName: string;
+        discount: number;
+        stockQty: number;
+        discountKnown: boolean;
+        preference: number | null;
+      }>;
     }> | null = null;
     try {
       const offers = await loadLiveStockOffers(db);
@@ -328,6 +334,7 @@ export const purchaseListSummaryFacts = ff
             discount,
             stockQty: deal.stockQty,
             discountKnown: known,
+            preference: deal.preference,
           };
         }),
       }));

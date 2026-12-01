@@ -396,6 +396,7 @@ const PurchaseListDetailDialog: React.FC<{
                           (item.deals || []).map((deal) => (
                             <Typography key={deal.priority} variant="caption" display="block">
                               {deal.priority} {deal.vendorName}
+                              {deal.preference ? ` · pref ${deal.preference}` : ''}
                               {deal.effectiveRate != null ? ` · ₹${deal.effectiveRate}` : ''}
                               {deal.scheme ? ` · ${deal.scheme}` : ''} · qty {deal.stockQty}
                               {deal.coversNeed ? '' : ' (short)'}

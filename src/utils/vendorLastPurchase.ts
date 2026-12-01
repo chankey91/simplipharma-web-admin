@@ -266,7 +266,15 @@ export type VendorSuggestion = {
   stockQty: number;
   /** False when this row has stock but the file did not state a discount. */
   discountKnown?: boolean;
+  /** 1 is the first vendor to buy from. Missing means no purchase preference. */
+  preference?: number | null;
 };
+
+/** Lower rank is chosen first. Vendors with no rank sort after every ranked vendor. */
+export function preferenceSortKey(value: number | null | undefined): number {
+  if (value == null || !Number.isFinite(value) || value < 1) return Number.POSITIVE_INFINITY;
+  return Math.floor(value);
+}
 
 /**
  * Vendors we have purchased this medicine from.
@@ -322,8 +330,9 @@ export function buildRankedPurchaseVendorsByMedicineId(
 
 /**
  * P1–P5. A vendor whose live-stock file lists the product comes first, even when
- * the quantity is 0. Discount, then quantity, ranks those vendors. Past bills fill
- * any slot still open.
+ * the quantity is 0. Preference 1 is chosen before preference 2 whenever that
+ * vendor lists the product. Vendors with no preference follow, ranked by
+ * discount, then quantity. Past bills fill any slot still open.
  */
 export function suggestVendors(live: VendorSuggestion[], history: VendorSuggestion[]): string[] {
   const byName = new Map<string, VendorSuggestion>();
@@ -349,12 +358,16 @@ export function suggestVendors(live: VendorSuggestion[], history: VendorSuggesti
       discount: useLiveDiscount ? row.discount : existing?.discount ?? row.discount,
       stockQty: row.stockQty,
       discountKnown: useLiveDiscount || existing?.discountKnown === true,
+      preference: row.preference ?? null,
     });
   }
   const ranked = [...byName.values()].sort((a, b) => {
     const aListed = liveKeys.has(a.vendorName.trim().toLowerCase());
     const bListed = liveKeys.has(b.vendorName.trim().toLowerCase());
     if (aListed !== bListed) return aListed ? -1 : 1;
+    const preferenceA = preferenceSortKey(a.preference);
+    const preferenceB = preferenceSortKey(b.preference);
+    if (preferenceA !== preferenceB) return preferenceA - preferenceB;
     if (b.discount !== a.discount) return b.discount - a.discount;
     return b.stockQty - a.stockQty;
   });

@@ -289,6 +289,7 @@ exports.purchaseListSummaryFacts = functionRegion_1.ff
                     discount,
                     stockQty: deal.stockQty,
                     discountKnown: known,
+                    preference: deal.preference,
                 };
             }),
         }));

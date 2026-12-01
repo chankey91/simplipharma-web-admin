@@ -476,6 +476,11 @@ export interface Vendor {
     bankName?: string;
   };
   isActive: boolean;
+  /**
+   * Purchase preference among live-stock vendors. 1 is chosen first whenever
+   * that vendor's current stock file lists the product.
+   */
+  liveStockPreference?: number;
   createdAt: Date | any;
 }
 

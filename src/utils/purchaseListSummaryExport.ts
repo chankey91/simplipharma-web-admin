@@ -373,7 +373,13 @@ type SummaryFacts = {
   past?: Array<{ medicineId: string; vendors: Array<{ vendorName: string; discount: number }> }>;
   live?: Array<{
     name: string;
-    vendors: Array<{ vendorName: string; discount: number; stockQty: number; discountKnown: boolean }>;
+    vendors: Array<{
+      vendorName: string;
+      discount: number;
+      stockQty: number;
+      discountKnown: boolean;
+      preference?: number | null;
+    }>;
   }> | null;
   photoLinks?: Array<{ medicineId: string; medicineName: string; demandId: string }>;
 };
@@ -394,6 +400,7 @@ function toLiveMap(
         discount: vendor.discount,
         stockQty: vendor.stockQty,
         discountKnown: vendor.discountKnown,
+        preference: vendor.preference ?? null,
       }))
     );
   }
@@ -498,13 +505,15 @@ function liveVendorsFromDeals(item: PurchaseListItem): VendorSuggestion[] {
         discount: priced.discount,
         stockQty: deal.stockQty,
         discountKnown: priced.known,
+        preference: deal.preference ?? null,
       };
     });
 }
 
 /**
  * Same columns as Orders → Summary, including P1–P5.
- * Live vendors are ranked from the current Typesense stock. Past bills fill any slot still open.
+ * Live vendors are ranked from the current Typesense stock, preference first.
+ * Past bills fill any slot still open.
  */
 export async function exportPurchaseListSummary(
   list: PurchaseList,

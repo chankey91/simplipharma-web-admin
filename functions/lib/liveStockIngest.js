@@ -502,6 +502,7 @@ exports.rankLiveStockNames = functionRegion_1.ff
                     discount: priced.discount,
                     stockQty: deal.stockQty,
                     discountKnown: priced.known,
+                    preference: deal.preference,
                 };
             }),
         })),

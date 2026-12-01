@@ -214,6 +214,8 @@ export type CurrentLiveStockOffer = {
   rate: number | null;
   effectiveRate: number | null;
   discountPercentage: number | null;
+  /** 1 is the first vendor to buy from. Null means no purchase preference. */
+  preference?: number | null;
 };
 
 /** Ranked live-stock vendors for these product names. Stock rows stay in Typesense. */

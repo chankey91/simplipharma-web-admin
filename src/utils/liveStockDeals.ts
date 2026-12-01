@@ -1,5 +1,5 @@
 import type { CurrentLiveStockOffer } from '../services/liveStock';
-import type { VendorSuggestion } from './vendorLastPurchase';
+import { preferenceSortKey, type VendorSuggestion } from './vendorLastPurchase';
 
 const STOP = new Set([
   'tab',
@@ -80,13 +80,16 @@ export function offerDiscountPercent(offer: {
 }
 
 function compareOffers(a: CurrentLiveStockOffer, b: CurrentLiveStockOffer): number {
+  const preferenceA = preferenceSortKey(a.preference);
+  const preferenceB = preferenceSortKey(b.preference);
+  if (preferenceA !== preferenceB) return preferenceA - preferenceB;
   const discountA = offerDiscountPercent(a).discount;
   const discountB = offerDiscountPercent(b).discount;
   if (discountA !== discountB) return discountB - discountA;
   return b.stockQty - a.stockQty;
 }
 
-/** One row per vendor whose stock file lists this product, including quantity 0. Discount, then stock. */
+/** One row per vendor whose stock file lists this product, including quantity 0. Preference, then discount, then stock. */
 export function rankLiveStockVendors(
   productName: string,
   offers: CurrentLiveStockOffer[]
@@ -104,6 +107,7 @@ export function rankLiveStockVendors(
       discount: priced.discount,
       stockQty: offer.stockQty,
       discountKnown: priced.known,
+      preference: offer.preference ?? null,
     };
   });
 }
