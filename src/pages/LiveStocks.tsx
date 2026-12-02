@@ -67,8 +67,24 @@ export const LiveStocksPage: React.FC = () => {
   });
 
   const vendors = useMemo(
-    () => (vendorsQuery.data || []).filter((vendor) => vendor.isActive !== false),
+    () =>
+      (vendorsQuery.data || [])
+        .filter((vendor) => vendor.isActive !== false)
+        .sort((a, b) =>
+          (a.vendorName || '').localeCompare(b.vendorName || '', undefined, { sensitivity: 'base' })
+        ),
     [vendorsQuery.data]
+  );
+  const uploads = useMemo(
+    () =>
+      [...(uploadsQuery.data || [])].sort((a, b) => {
+        const byName = (a.vendorName || '').localeCompare(b.vendorName || '', undefined, {
+          sensitivity: 'base',
+        });
+        if (byName !== 0) return byName;
+        return (a.fileName || '').localeCompare(b.fileName || '', undefined, { sensitivity: 'base' });
+      }),
+    [uploadsQuery.data]
   );
   const preferenceRows = useMemo(() => {
     const byId = new Map<string, { vendorId: string; vendorName: string; saved: number | null }>();
@@ -266,7 +282,7 @@ export const LiveStocksPage: React.FC = () => {
         <Box sx={{ display: 'flex', justifyContent: 'flex-end', px: 2, pt: 1.5, pb: 1 }}>
           <Button
             variant="contained"
-            disabled={savingPreferences || (uploadsQuery.data || []).length === 0}
+            disabled={savingPreferences || uploads.length === 0}
             onClick={() => void savePreferences()}
           >
             {savingPreferences ? 'Saving…' : 'Save preference'}
@@ -285,12 +301,12 @@ export const LiveStocksPage: React.FC = () => {
               </TableRow>
             </TableHead>
             <TableBody>
-              {(uploadsQuery.data || []).length === 0 ? (
+              {uploads.length === 0 ? (
                 <TableRow>
                   <TableCell colSpan={6}>No stock files loaded yet.</TableCell>
                 </TableRow>
               ) : (
-                (uploadsQuery.data || []).map((upload) => (
+                uploads.map((upload) => (
                   <TableRow key={upload.id} selected={selected?.id === upload.id} hover>
                     <TableCell>{upload.vendorName}</TableCell>
                     <TableCell>

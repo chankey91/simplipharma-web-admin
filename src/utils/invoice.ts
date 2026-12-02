@@ -311,7 +311,14 @@ async function prepareOrderInvoiceData(
   );
 
   const taxableByGstRate = new Map<number, number>();
-  const items = invoiceMedicines.map((item, index) => {
+  const invoiceMedicinesByName = [...invoiceMedicines].sort((a, b) =>
+    formatInvoiceProductName(a.name || 'Unknown').localeCompare(
+      formatInvoiceProductName(b.name || 'Unknown'),
+      undefined,
+      { sensitivity: 'base' }
+    )
+  );
+  const items = invoiceMedicinesByName.map((item, index) => {
     const medicineDetails = item.medicineId ? medicineDetailsMap.get(item.medicineId) : undefined;
     const allocs = item.batchAllocations;
     const e = orderLineInvoiceEconomics(
