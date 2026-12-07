@@ -389,11 +389,13 @@ export const getPaymentRequestsByStatus = async (
       orderBy('createdAt', 'desc')
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => parsePaymentRequestDoc(d.id, d.data() as Record<string, unknown>));
+    return snap.docs
+      .map((d) => parsePaymentRequestDoc(d.id, d.data() as Record<string, unknown>))
+      .filter((r) => !isSoCollectedCashRequest(r));
   } catch (error) {
     console.warn('getPaymentRequestsByStatus query failed, filtering in memory:', error);
     const list = await getAllPaymentRequests();
-    return list.filter((r) => r.status === status);
+    return list.filter((r) => r.status === status && !isSoCollectedCashRequest(r));
   }
 };
 
@@ -415,11 +417,23 @@ export const getPaymentRequestStatusCounts = async (): Promise<
     PAYMENT_REQUEST_STATUSES.forEach((s, i) => {
       counts[s] = snaps[i].data().count ?? 0;
     });
+    try {
+      const soSnap = await getDocs(query(col, where('submittedByRole', '==', 'salesOfficer')));
+      for (const d of soSnap.docs) {
+        const data = d.data() as { method?: string; status?: PaymentRequestStatus; submittedBy?: string };
+        if (data.method !== 'cash' || !data.submittedBy || !data.status) continue;
+        if (counts[data.status] == null) continue;
+        counts[data.status] = Math.max(0, counts[data.status] - 1);
+      }
+    } catch (soCashError) {
+      console.warn('SO cash count adjustment skipped:', soCashError);
+    }
     return counts;
   } catch (error) {
     console.warn('getPaymentRequestStatusCounts failed, falling back to full scan:', error);
     const list = await getAllPaymentRequests();
     for (const r of list) {
+      if (isSoCollectedCashRequest(r)) continue;
       if (counts[r.status] != null) counts[r.status]++;
     }
     return counts;
