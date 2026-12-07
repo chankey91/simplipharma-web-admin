@@ -172,16 +172,15 @@ export const useCreatePurchaseInvoice = () => {
       updateStock?: boolean;
       onProgress?: (progress: CreatePurchaseInvoiceProgress) => void;
     }) => createPurchaseInvoice(invoiceData, updateStock ?? true, onProgress),
-    onSuccess: async () => {
-      // Invalidate queries to refresh data
-      await queryClient.invalidateQueries({ queryKey: ['purchaseInvoices'] });
-      await queryClient.invalidateQueries({ queryKey: ['payablePurchaseInvoices'] });
-      await queryClient.invalidateQueries({ queryKey: ['purchaseInvoicesSearch'] });
-      await queryClient.invalidateQueries({ queryKey: ['purchaseInvoiceAmountTotal'] });
-      // Force refetch medicines to get updated stock
-      await queryClient.invalidateQueries({ queryKey: ['medicines'] });
-      // Also refetch any medicine detail pages
-      await queryClient.invalidateQueries({ queryKey: ['medicine'] });
+    onSuccess: () => {
+      // Refresh lists after the save returns. Do not wait on those refetches —
+      // they reload large catalogs and were keeping the save button spinning.
+      void queryClient.invalidateQueries({ queryKey: ['purchaseInvoices'] });
+      void queryClient.invalidateQueries({ queryKey: ['payablePurchaseInvoices'] });
+      void queryClient.invalidateQueries({ queryKey: ['purchaseInvoicesSearch'] });
+      void queryClient.invalidateQueries({ queryKey: ['purchaseInvoiceAmountTotal'] });
+      void queryClient.invalidateQueries({ queryKey: ['medicines'] });
+      void queryClient.invalidateQueries({ queryKey: ['medicine'] });
     }
   });
 };
@@ -238,14 +237,14 @@ export const useUpdatePurchaseInvoiceWithStock = () => {
       invoiceData: Partial<PurchaseInvoice> & { items: PurchaseInvoice['items'] };
       onProgress?: (progress: CreatePurchaseInvoiceProgress) => void;
     }) => updatePurchaseInvoiceWithStock(invoiceId, invoiceData, onProgress),
-    onSuccess: async (_, variables) => {
-      await queryClient.invalidateQueries({ queryKey: ['purchaseInvoices'] });
-      await queryClient.invalidateQueries({ queryKey: ['payablePurchaseInvoices'] });
-      await queryClient.invalidateQueries({ queryKey: ['purchaseInvoicesSearch'] });
-      await queryClient.invalidateQueries({ queryKey: ['purchaseInvoiceAmountTotal'] });
-      await queryClient.invalidateQueries({ queryKey: ['purchaseInvoice', variables.invoiceId] });
-      await queryClient.invalidateQueries({ queryKey: ['medicines'] });
-      await queryClient.invalidateQueries({ queryKey: ['medicine'] });
+    onSuccess: (_, variables) => {
+      void queryClient.invalidateQueries({ queryKey: ['purchaseInvoices'] });
+      void queryClient.invalidateQueries({ queryKey: ['payablePurchaseInvoices'] });
+      void queryClient.invalidateQueries({ queryKey: ['purchaseInvoicesSearch'] });
+      void queryClient.invalidateQueries({ queryKey: ['purchaseInvoiceAmountTotal'] });
+      void queryClient.invalidateQueries({ queryKey: ['purchaseInvoice', variables.invoiceId] });
+      void queryClient.invalidateQueries({ queryKey: ['medicines'] });
+      void queryClient.invalidateQueries({ queryKey: ['medicine'] });
     },
   });
 };

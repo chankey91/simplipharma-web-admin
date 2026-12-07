@@ -43,7 +43,7 @@ import {
   Edit,
 } from '@mui/icons-material';
 import { useVendors } from '../hooks/useVendors';
-import { useCreateMedicine, useMedicine, useUpdateMedicine } from '../hooks/useInventory';
+import { useCreateMedicine, useMedicine } from '../hooks/useInventory';
 import { useCreatePurchaseInvoice, usePurchaseInvoice, useUpdatePurchaseInvoiceWithStock, useVendorLastPurchases } from '../hooks/usePurchaseInvoices';
 import { RetailerLastSchemeHint } from '../components/RetailerLastSchemeHint';
 import { PurchaseInvoiceItem, Medicine, Vendor, StockBatch } from '../types';
@@ -83,7 +83,7 @@ import type { MedicineResolveOption } from '../services/medicineResolution';
 import { getTodayDateStringIST, getYearIST } from '../utils/dateTime';
 import { formatPurchaseSchemeLabel } from '../utils/purchaseSchemeLabel';
 import { getMedicinePickerLabel } from '../utils/medicinePickerLabel';
-import { normalizeFirestoreDate, getMedicineById, ensureMedicineNonReturnable, setMedicineNonReturnable } from '../services/inventory';
+import { normalizeFirestoreDate, getMedicineById, ensureMedicineNonReturnable, setMedicineNonReturnable, updateMedicine } from '../services/inventory';
 import { useAppDialog } from '../context/AppDialogProvider';
 import { VendorFormDialog } from '../components/VendorFormDialog';
 import { purchaseItemStockBatchNumber } from '../utils/purchaseInvoiceBatch';
@@ -158,7 +158,6 @@ export const CreatePurchaseInvoicePage: React.FC = () => {
   const { canWrite } = useAuth();
   const canEditPurchases = canWrite('purchases');
   const createMedicineMutation = useCreateMedicine();
-  const updateMedicineMutation = useUpdateMedicine();
   const createInvoiceMutation = useCreatePurchaseInvoice();
   const updateInvoiceMutation = useUpdatePurchaseInvoiceWithStock();
   const { alert, confirm, prompt } = useAppDialog();
@@ -236,10 +235,12 @@ export const CreatePurchaseInvoicePage: React.FC = () => {
     notes: '',
     additionalDiscount: '',
   });
+  // Do not scan every purchase invoice here. That download was blocking the page for
+  // half a minute while a line was added. Batch fields on the medicine still prefill the line.
   const { lastPurchaseByMedicineId, nrNrxByMedicineId } = useVendorLastPurchases(
     undefined,
     undefined,
-    { enabled: true }
+    { enabled: false }
   );
 
   const [items, setItems] = useState<PurchaseInvoiceItem[]>([]);
@@ -465,7 +466,7 @@ export const CreatePurchaseInvoicePage: React.FC = () => {
       }
       writeLocalFormDraft<PurchaseLocalDraft>(purchaseDraftKey, {
         invoiceData,
-        items,
+        items: items.map(({ qrCode: _qr, ...item }) => item),
         currentItem,
       });
     }, 400);
@@ -1095,38 +1096,15 @@ export const CreatePurchaseInvoicePage: React.FC = () => {
       });
     }
 
-    if (medicineId) {
-      const nonReturnable = currentItem.nonReturnable === true;
-      try {
-        await setMedicineNonReturnable(medicineId, nonReturnable);
-        const existing = lookupMedicine(medicineId);
-        if (existing) rememberMedicine({ ...existing, nonReturnable });
-        if (selectedMedicine?.id === medicineId) {
-          setSelectedMedicine({ ...selectedMedicine, nonReturnable });
-        }
-      } catch (error) {
-        console.warn('Failed to save non-returnable on medicine master', error);
-      }
-      try {
-        await updateMedicineMutation.mutateAsync({
-          medicineId,
-          updates: { gstRate },
-        });
-        const existing = lookupMedicine(medicineId);
-        if (existing) rememberMedicine({ ...existing, gstRate, nonReturnable });
-        if (selectedMedicine?.id === medicineId) {
-          setSelectedMedicine({ ...selectedMedicine, gstRate, nonReturnable });
-        }
-      } catch (error) {
-        console.warn('Failed to update medicine GST on master', error);
-      }
-    }
+    const nonReturnableFlag = currentItem.nonReturnable === true;
+    const existingMaster = medicineId ? lookupMedicine(medicineId) : undefined;
 
     setItemDialog({ open: false, itemIndex: null });
     setSelectedMedicine(null);
     setMedicineSearchInput('');
     focusMedicineSearch();
     setExpiryDateError(''); // Clear error when dialog closes
+    setSuggestionNote(null);
     setCurrentItem({
       medicineId: '',
       medicineName: '',
@@ -1146,6 +1124,23 @@ export const CreatePurchaseInvoicePage: React.FC = () => {
       nonReturnable: false,
       nrxDrug: false,
     });
+
+    if (!medicineId) return;
+    if (existingMaster) {
+      rememberMedicine({ ...existingMaster, nonReturnable: nonReturnableFlag, gstRate });
+    }
+    const masterNrKnown = typeof existingMaster?.nonReturnable === 'boolean';
+    const masterGst = existingMaster ? resolveGstRate(existingMaster.gstRate) : undefined;
+    if (!masterNrKnown || existingMaster?.nonReturnable !== nonReturnableFlag) {
+      void setMedicineNonReturnable(medicineId, nonReturnableFlag).catch((error) => {
+        console.warn('Failed to save non-returnable on medicine master', error);
+      });
+    }
+    if (masterGst !== gstRate) {
+      void updateMedicine(medicineId, { gstRate }).catch((error) => {
+        console.warn('Failed to update medicine GST on master', error);
+      });
+    }
   };
 
   const handleEditItem = async (index: number) => {
