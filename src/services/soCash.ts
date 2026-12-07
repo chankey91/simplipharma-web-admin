@@ -13,7 +13,10 @@ import {
 } from './firebase';
 import type { PaymentRequest, SoCashRemittance } from '../types';
 import {
+  approvePaymentRequest,
+  getPendingPaymentRequests,
   isSoCollectedCashRequest,
+  rejectPaymentRequest,
   resolveSoCashCollector,
 } from './paymentRequests';
 
@@ -53,13 +56,43 @@ export type SoCashBagRow = {
 
 export type SoCashStatusFilter = 'unremitted' | 'remitted' | 'all';
 
+export type SoCashInvoiceLine = {
+  orderId: string;
+  invoiceNumber?: string;
+  retailerId?: string;
+  retailerName?: string;
+  amount: number;
+  dueAmount?: number;
+  paymentRequestId?: string;
+};
+
+/** One cash submission from a sales officer, with the invoices they marked. */
+export type SoCashSubmission = {
+  id: string;
+  salesOfficerId: string;
+  salesOfficerName: string;
+  lines: SoCashInvoiceLine[];
+  totalAmount: number;
+  cashReference?: string;
+  notes?: string;
+  paymentRequestIds: string[];
+  createdAt?: Date | null;
+  /** Built from an older payment request that has no parent submission. */
+  synthetic?: boolean;
+};
+
 export function isSoCashRemitted(r: PaymentRequest): boolean {
   return r.remittanceStatus === 'remitted';
 }
 
 function requestDate(value: unknown): Date | null {
   if (!value) return null;
-  const d = value instanceof Date ? value : new Date(value as string);
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+  if (typeof (value as { toDate?: () => Date }).toDate === 'function') {
+    const d = (value as { toDate: () => Date }).toDate();
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const d = new Date(value as string);
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
@@ -302,4 +335,161 @@ export async function remittanceSoCash(payload: {
     remittedAt: new Date(),
     createdAt: new Date(),
   };
+}
+
+function parseInvoiceLines(value: unknown): SoCashInvoiceLine[] {
+  if (!Array.isArray(value)) return [];
+  const lines: SoCashInvoiceLine[] = [];
+  for (const line of value) {
+    const row = line as Record<string, unknown>;
+    const orderId = String(row.orderId || '').trim();
+    const amount = roundMoney2(Number(row.amount || 0));
+    if (!orderId || amount <= 0) continue;
+    const parsed: SoCashInvoiceLine = { orderId, amount };
+    if (row.invoiceNumber) parsed.invoiceNumber = String(row.invoiceNumber);
+    if (row.retailerId) parsed.retailerId = String(row.retailerId);
+    if (row.retailerName) parsed.retailerName = String(row.retailerName);
+    if (row.dueAmount != null) parsed.dueAmount = roundMoney2(Number(row.dueAmount));
+    if (row.paymentRequestId) parsed.paymentRequestId = String(row.paymentRequestId);
+    lines.push(parsed);
+  }
+  return lines;
+}
+
+function submissionFromPayment(request: PaymentRequest): SoCashSubmission {
+  const collector = resolveSoCashCollector(request);
+  const amount = roundMoney2(Number(request.requestedAmount || 0));
+  return {
+    id: `payment:${request.id}`,
+    salesOfficerId: collector?.id || request.submittedBy || '',
+    salesOfficerName: collector?.name || request.submittedByName || 'Sales officer',
+    lines: [
+      {
+        orderId: request.orderId,
+        invoiceNumber: request.invoiceNumber,
+        retailerId: request.retailerId,
+        retailerName: request.retailerName,
+        amount,
+        dueAmount: Number(request.dueBeforeRequestSnapshot || 0),
+        paymentRequestId: request.id,
+      },
+    ],
+    totalAmount: amount,
+    cashReference: request.cashReference,
+    notes: request.notes,
+    paymentRequestIds: [request.id],
+    createdAt: requestDate(request.createdAt),
+    synthetic: true,
+  };
+}
+
+/** Cash submissions waiting for admin confirmation, including older one-invoice requests. */
+export async function getSoCashSubmissionsToConfirm(): Promise<SoCashSubmission[]> {
+  const [parentResult, pending] = await Promise.all([
+    getDocs(
+      query(collection(db, 'so_cash_requests'), where('status', '==', 'pending_admin_review'))
+    ).catch((error) => {
+      console.warn('Could not load so_cash_requests', error);
+      return null;
+    }),
+    getPendingPaymentRequests(),
+  ]);
+  const parentDocs = parentResult?.docs ?? [];
+  const soPending = pending.filter(isSoCollectedCashRequest);
+  const submissions: SoCashSubmission[] = parentDocs.map((d) => {
+    const data = d.data() as Record<string, unknown>;
+    const linked = soPending.filter((r) => r.soCashRequestId === d.id);
+    const storedIds = Array.isArray(data.paymentRequestIds)
+      ? data.paymentRequestIds.map((id) => String(id))
+      : [];
+    const paymentRequestIds = [...new Set([...storedIds, ...linked.map((r) => r.id)])];
+    const lines = parseInvoiceLines(data.lines);
+    return {
+      id: d.id,
+      salesOfficerId: String(data.salesOfficerId || ''),
+      salesOfficerName: String(data.salesOfficerName || 'Sales officer'),
+      lines:
+        lines.length > 0
+          ? lines
+          : linked.map((r) => ({
+              orderId: r.orderId,
+              invoiceNumber: r.invoiceNumber,
+              retailerId: r.retailerId,
+              retailerName: r.retailerName,
+              amount: roundMoney2(Number(r.requestedAmount || 0)),
+              dueAmount: Number(r.dueBeforeRequestSnapshot || 0),
+              paymentRequestId: r.id,
+            })),
+      totalAmount: roundMoney2(Number(data.totalAmount || 0)),
+      cashReference: data.cashReference ? String(data.cashReference) : undefined,
+      notes: data.notes ? String(data.notes) : undefined,
+      paymentRequestIds,
+      createdAt: requestDate(data.createdAt),
+    };
+  });
+
+  const covered = new Set(submissions.flatMap((s) => s.paymentRequestIds));
+  const coveredParents = new Set(submissions.map((s) => s.id));
+  for (const request of soPending) {
+    if (covered.has(request.id)) continue;
+    if (request.soCashRequestId && coveredParents.has(request.soCashRequestId)) continue;
+    submissions.push(submissionFromPayment(request));
+  }
+
+  return submissions.sort((a, b) => (b.createdAt?.getTime() || 0) - (a.createdAt?.getTime() || 0));
+}
+
+export async function approveSoCashSubmission(
+  submission: SoCashSubmission,
+  reviewedBy: string
+): Promise<void> {
+  if (submission.paymentRequestIds.length === 0) {
+    throw new Error('This request has no invoices to confirm.');
+  }
+  const failed: string[] = [];
+  for (const requestId of submission.paymentRequestIds) {
+    try {
+      await approvePaymentRequest(requestId, { reviewedBy });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Failed';
+      if (/only pending/i.test(message)) continue;
+      failed.push(message);
+    }
+  }
+  if (failed.length > 0) {
+    throw new Error(
+      failed.length === submission.paymentRequestIds.length
+        ? failed[0]
+        : `Confirmed some invoices. ${failed.length} could not be posted: ${failed[0]}`
+    );
+  }
+  if (!submission.synthetic) {
+    await updateDoc(doc(db, 'so_cash_requests', submission.id), {
+      status: 'approved',
+      reviewedBy,
+      reviewedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
+}
+
+export async function rejectSoCashSubmission(
+  submission: SoCashSubmission,
+  payload: { reviewedBy: string; rejectionReason: string }
+): Promise<void> {
+  if (submission.paymentRequestIds.length === 0) {
+    throw new Error('This request has no invoices to reject.');
+  }
+  for (const requestId of submission.paymentRequestIds) {
+    await rejectPaymentRequest(requestId, payload);
+  }
+  if (!submission.synthetic) {
+    await updateDoc(doc(db, 'so_cash_requests', submission.id), {
+      status: 'rejected',
+      rejectionReason: payload.rejectionReason,
+      reviewedBy: payload.reviewedBy,
+      reviewedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  }
 }

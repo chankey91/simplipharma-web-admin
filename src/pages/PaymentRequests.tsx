@@ -178,10 +178,9 @@ export const PaymentRequestsPage: React.FC = () => {
       </Box>
 
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        Retailer/SO payment requests for delivered invoices. Approve posts cash/online plus wallet
-        credit. Wallet-only requests show ₹0.00 requested — they still settle the invoice when
-        approved. Revert on an approved request undoes those postings unless SO cash is already
-        remitted.
+        Retailer online, wallet, and other payment requests. Cash a sales officer collects is
+        reviewed on SO cash, not here. Revert on an approved request undoes those postings unless
+        SO cash is already remitted.
       </Typography>
 
       <Tabs value={tab} onChange={(_, v) => setTab(v)} sx={{ mb: 2 }}>

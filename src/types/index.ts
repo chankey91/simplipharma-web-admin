@@ -345,6 +345,8 @@ export interface PaymentRequest {
   submittedByName?: string;
   /** Territory SO on the order (may differ from submitter for retailer-submitted). */
   salesOfficerId?: string;
+  /** Groups this invoice into one SO cash submission. */
+  soCashRequestId?: string;
   /** Set on approve for SO-collected cash. */
   collectedBySoId?: string;
   collectedBySoName?: string;

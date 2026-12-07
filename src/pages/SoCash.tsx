@@ -28,13 +28,17 @@ import * as XLSX from 'xlsx';
 import { auth } from '../services/firebase';
 import {
   backfillSoCashCollectionFields,
+  approveSoCashSubmission,
   getSoCashRequests,
+  getSoCashSubmissionsToConfirm,
   groupUnremittedBySo,
   isSoCashRemitted,
+  rejectSoCashSubmission,
   remittanceSoCash,
   soCashRecordDate,
   type SoCashBagRow,
   type SoCashStatusFilter,
+  type SoCashSubmission,
 } from '../services/soCash';
 import type { PaymentRequest } from '../types';
 import { useAppDialog } from '../context/AppDialogProvider';
@@ -130,31 +134,52 @@ function exportSoCashRows(
   XLSX.writeFile(wb, filename);
 }
 
+type SoCashPageTab = 'pending' | SoCashStatusFilter;
+
 export const SoCashPage: React.FC = () => {
   const { alert, confirm } = useAppDialog();
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState<SoCashStatusFilter>('unremitted');
+  const [tab, setTab] = useState<SoCashPageTab>('pending');
   const [fromDate, setFromDate] = useState(toInputDate(startOfMonth(new Date())));
   const [toDate, setToDate] = useState(toInputDate(new Date()));
   const [expandedSoId, setExpandedSoId] = useState<string | null>(null);
+  const [expandedSubmissionId, setExpandedSubmissionId] = useState<string | null>(null);
   const [notesBySo, setNotesBySo] = useState<Record<string, string>>({});
   const [selectedBySo, setSelectedBySo] = useState<Record<string, string[]>>({});
+  const [rejectReasonById, setRejectReasonById] = useState<Record<string, string>>({});
 
   const range = useMemo(() => parseRange(fromDate, toDate), [fromDate, toDate]);
   const rangeInvalid = Boolean(fromDate || toDate) && range == null;
 
+  const isPendingTab = tab === 'pending';
   const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ['so-cash', tab, range?.fromMs ?? null, range?.toMs ?? null],
     queryFn: () =>
       getSoCashRequests({
-        status: tab,
+        status: tab === 'pending' ? 'unremitted' : tab,
         fromMs: range?.fromMs,
         toMs: range?.toMs,
       }),
-    enabled: !rangeInvalid,
+    enabled: !isPendingTab && !rangeInvalid,
+  });
+  const {
+    data: submissions,
+    isLoading: submissionsLoading,
+    error: submissionsError,
+    refetch: refetchSubmissions,
+    isFetching: submissionsFetching,
+  } = useQuery({
+    queryKey: ['so-cash-submissions'],
+    queryFn: getSoCashSubmissionsToConfirm,
+    enabled: isPendingTab,
   });
 
   const rows = useMemo(() => groupUnremittedBySo(data ?? []), [data]);
+  const pendingRows = submissions ?? [];
+  const pendingTotal = useMemo(
+    () => pendingRows.reduce((sum, submission) => sum + submission.totalAmount, 0),
+    [pendingRows]
+  );
   const totalAmount = useMemo(
     () =>
       rows.reduce(
@@ -276,14 +301,79 @@ export const SoCashPage: React.FC = () => {
     exportSoCashRows(source, filename, tab === 'remitted' ? 'Remitted' : 'Unremitted');
   };
 
-  const busy = remitMutation.isPending || backfillMutation.isPending;
-  const isRemittedTab = tab === 'remitted';
+  const confirmMutation = useMutation({
+    mutationFn: (submission: SoCashSubmission) =>
+      approveSoCashSubmission(
+        submission,
+        auth.currentUser?.email || auth.currentUser?.uid || 'admin'
+      ),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['so-cash-submissions'] });
+      await queryClient.invalidateQueries({ queryKey: ['so-cash'] });
+      await queryClient.invalidateQueries({ queryKey: ['paymentRequests'] });
+      await alert('Cash request confirmed. The invoices are posted and the cash is unremitted until it is handed to the office.', {
+        severity: 'success',
+      });
+    },
+    onError: async (err: unknown) => {
+      await queryClient.invalidateQueries({ queryKey: ['so-cash-submissions'] });
+      await alert(err instanceof Error ? err.message : 'Could not confirm the cash request', {
+        severity: 'error',
+      });
+    },
+  });
 
-  if (isLoading) return <Typography>Loading SO cash…</Typography>;
-  if (error) {
+  const rejectMutation = useMutation({
+    mutationFn: (submission: SoCashSubmission) =>
+      rejectSoCashSubmission(submission, {
+        reviewedBy: auth.currentUser?.email || auth.currentUser?.uid || 'admin',
+        rejectionReason: (rejectReasonById[submission.id] || '').trim(),
+      }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ['so-cash-submissions'] });
+      await queryClient.invalidateQueries({ queryKey: ['paymentRequests'] });
+      await alert('Cash request rejected. The sales officer can send it again.', { severity: 'success' });
+    },
+    onError: async (err: unknown) => {
+      await alert(err instanceof Error ? err.message : 'Could not reject the cash request', {
+        severity: 'error',
+      });
+    },
+  });
+
+  const handleConfirm = async (submission: SoCashSubmission) => {
+    const ok = await confirm(
+      `Confirm ${formatCurrency(submission.totalAmount)} from ${submission.salesOfficerName} across ${submission.lines.length} invoice(s)? Each invoice is posted with the amount the officer sent.`,
+      { title: 'Confirm SO cash', confirmLabel: 'Confirm' }
+    );
+    if (!ok) return;
+    await confirmMutation.mutateAsync(submission);
+  };
+
+  const handleRejectSubmission = async (submission: SoCashSubmission) => {
+    const reason = (rejectReasonById[submission.id] || '').trim();
+    if (!reason) {
+      await alert('Enter a reason before rejecting this cash request.', { severity: 'warning' });
+      return;
+    }
+    await rejectMutation.mutateAsync(submission);
+    setRejectReasonById((prev) => ({ ...prev, [submission.id]: '' }));
+  };
+
+  const busy =
+    remitMutation.isPending ||
+    backfillMutation.isPending ||
+    confirmMutation.isPending ||
+    rejectMutation.isPending;
+  const isRemittedTab = tab === 'remitted';
+  const pageLoading = isPendingTab ? submissionsLoading : isLoading;
+  const pageError = isPendingTab ? submissionsError : error;
+
+  if (pageLoading) return <Typography>Loading SO cash…</Typography>;
+  if (pageError) {
     return (
       <Alert severity="error">
-        {(error as Error)?.message || 'Failed to load SO cash.'}
+        {(pageError as Error)?.message || 'Failed to load SO cash.'}
       </Alert>
     );
   }
@@ -304,7 +394,7 @@ export const SoCashPage: React.FC = () => {
             variant="outlined"
             startIcon={<FileDownload />}
             onClick={() => void handleExport()}
-            disabled={rows.length === 0 || rangeInvalid}
+            disabled={isPendingTab || rows.length === 0 || rangeInvalid}
           >
             Export this tab
           </Button>
@@ -319,8 +409,11 @@ export const SoCashPage: React.FC = () => {
           <Button
             variant="outlined"
             startIcon={<Refresh />}
-            onClick={() => refetch()}
-            disabled={isFetching}
+            onClick={() => {
+              if (isPendingTab) void refetchSubmissions();
+              else void refetch();
+            }}
+            disabled={isPendingTab ? submissionsFetching : isFetching}
           >
             Refresh
           </Button>
@@ -328,9 +421,9 @@ export const SoCashPage: React.FC = () => {
       </Box>
 
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        Cash collected by sales officers. Unremitted is cash still with the SO. Remitted is cash
-        already handed to the office. Date range filters approved date (unremitted) or remitted
-        date. Export remitted + unremitted uses the same dates.
+        Cash collected by sales officers. To confirm lists the invoice amounts an officer sent for
+        review. Unremitted is cash still with the officer after you confirm it. Remitted is cash
+        already handed to the office.
       </Typography>
 
       <Paper sx={{ p: 2, mb: 2 }}>
@@ -367,26 +460,161 @@ export const SoCashPage: React.FC = () => {
           </Typography>
         ) : null}
         <Typography variant="subtitle1" sx={{ mt: 2 }}>
-          {isRemittedTab ? 'Total remitted' : 'Total unremitted'}:{' '}
+          {isPendingTab ? 'To confirm' : isRemittedTab ? 'Total remitted' : 'Total unremitted'}:{' '}
           <Typography component="span" fontWeight={700}>
-            {formatCurrency(totalAmount)}
+            {formatCurrency(isPendingTab ? pendingTotal : totalAmount)}
           </Typography>
           {' · '}
-          {rows.length} sales officer{rows.length === 1 ? '' : 's'}
+          {isPendingTab
+            ? `${pendingRows.length} request${pendingRows.length === 1 ? '' : 's'}`
+            : `${rows.length} sales officer${rows.length === 1 ? '' : 's'}`}
         </Typography>
       </Paper>
 
       <Tabs
         value={tab}
-        onChange={(_, v: SoCashStatusFilter) => {
+        onChange={(_, v: SoCashPageTab) => {
           setTab(v);
           setExpandedSoId(null);
+          setExpandedSubmissionId(null);
         }}
         sx={{ mb: 2 }}
       >
+        <Tab value="pending" label={`To confirm (${pendingRows.length})`} />
         <Tab value="unremitted" label="Unremitted" />
         <Tab value="remitted" label="Remitted" />
       </Tabs>
+
+      {isPendingTab ? (
+        <TableContainer component={Paper} sx={{ mb: 2 }}>
+          <Table size="small">
+            <TableHead>
+              <TableRow>
+                <TableCell width={48} />
+                <TableCell>Sales officer</TableCell>
+                <TableCell>Sent</TableCell>
+                <TableCell align="right">Invoices</TableCell>
+                <TableCell align="right">Amount</TableCell>
+                <TableCell align="right">Action</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {pendingRows.length === 0 ? (
+                <TableRow>
+                  <TableCell colSpan={6} align="center">
+                    <Typography color="text.secondary" sx={{ py: 3 }}>
+                      No cash requests to confirm.
+                    </Typography>
+                  </TableCell>
+                </TableRow>
+              ) : (
+                pendingRows.map((submission) => {
+                  const open = expandedSubmissionId === submission.id;
+                  return (
+                    <React.Fragment key={submission.id}>
+                      <TableRow hover>
+                        <TableCell>
+                          <IconButton
+                            size="small"
+                            onClick={() => setExpandedSubmissionId(open ? null : submission.id)}
+                          >
+                            {open ? <ExpandLess /> : <ExpandMore />}
+                          </IconButton>
+                        </TableCell>
+                        <TableCell>
+                          <Typography fontWeight={500}>{submission.salesOfficerName}</Typography>
+                          {submission.notes ? (
+                            <Typography variant="caption" color="text.secondary" display="block">
+                              {submission.notes}
+                            </Typography>
+                          ) : null}
+                        </TableCell>
+                        <TableCell>
+                          {submission.createdAt ? format(submission.createdAt, 'dd MMM yyyy, HH:mm') : '—'}
+                        </TableCell>
+                        <TableCell align="right">{submission.lines.length}</TableCell>
+                        <TableCell align="right">{formatCurrency(submission.totalAmount)}</TableCell>
+                        <TableCell align="right">
+                          <Box display="flex" justifyContent="flex-end" gap={1} flexWrap="wrap">
+                            <Button
+                              size="small"
+                              variant="contained"
+                              disabled={busy}
+                              onClick={() => void handleConfirm(submission)}
+                            >
+                              Confirm
+                            </Button>
+                            <TextField
+                              size="small"
+                              placeholder="Reject reason"
+                              value={rejectReasonById[submission.id] || ''}
+                              onChange={(e) =>
+                                setRejectReasonById((prev) => ({
+                                  ...prev,
+                                  [submission.id]: e.target.value,
+                                }))
+                              }
+                            />
+                            <Button
+                              size="small"
+                              color="error"
+                              variant="outlined"
+                              disabled={busy}
+                              onClick={() => void handleRejectSubmission(submission)}
+                            >
+                              Reject
+                            </Button>
+                          </Box>
+                        </TableCell>
+                      </TableRow>
+                      <TableRow>
+                        <TableCell colSpan={6} sx={{ py: 0, borderBottom: open ? undefined : 0 }}>
+                          <Collapse in={open} unmountOnExit>
+                            <Box sx={{ py: 1.5 }}>
+                              <Table size="small">
+                                <TableHead>
+                                  <TableRow>
+                                    <TableCell>Store</TableCell>
+                                    <TableCell>Invoice</TableCell>
+                                    <TableCell align="right">Amount</TableCell>
+                                    <TableCell align="right">Due</TableCell>
+                                  </TableRow>
+                                </TableHead>
+                                <TableBody>
+                                  {submission.lines.map((line) => (
+                                    <TableRow key={`${submission.id}-${line.orderId}`}>
+                                      <TableCell>{line.retailerName || '—'}</TableCell>
+                                      <TableCell>
+                                        <Link
+                                          component={RouterLink}
+                                          to={`/orders/${line.orderId}`}
+                                          underline="hover"
+                                        >
+                                          {line.invoiceNumber || line.orderId}
+                                        </Link>
+                                      </TableCell>
+                                      <TableCell align="right">{formatCurrency(line.amount)}</TableCell>
+                                      <TableCell align="right">
+                                        {line.dueAmount != null ? formatCurrency(line.dueAmount) : '—'}
+                                      </TableCell>
+                                    </TableRow>
+                                  ))}
+                                </TableBody>
+                              </Table>
+                            </Box>
+                          </Collapse>
+                        </TableCell>
+                      </TableRow>
+                    </React.Fragment>
+                  );
+                })
+              )}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      ) : null}
+
+      {!isPendingTab ? (
 
       <TableContainer component={Paper}>
         <Table size="small">
@@ -588,6 +816,7 @@ export const SoCashPage: React.FC = () => {
           </TableBody>
         </Table>
       </TableContainer>
+      ) : null}
     </Box>
   );
 };

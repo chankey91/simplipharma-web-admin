@@ -380,22 +380,21 @@ function masterFromDoc(
   };
 }
 
-/** Load batches for one medicine from medicineBatches (preferred). */
-export const getMedicineBatches = async (medicineId: string): Promise<StockBatch[]> => {
-  const q = query(
-    collection(db, MEDICINE_BATCHES_COLLECTION),
-    where('medicineId', '==', medicineId)
+async function fetchMedicineBatchDocs(medicineId: string, gstRate: number): Promise<StockBatch[]> {
+  const snapshot = await getDocs(
+    query(collection(db, MEDICINE_BATCHES_COLLECTION), where('medicineId', '==', medicineId))
   );
-  const snapshot = await getDocs(q);
   if (snapshot.empty) return [];
-
-  // gstRate needed for standardDiscount — load once if any docs
-  const medicineDoc = await getDoc(doc(db, 'medicines', medicineId));
-  const gstRate = medicineDoc.exists() ? parseGstRate(medicineDoc.data()) : 5;
-
   return snapshot.docs.map((d) =>
     parseStockBatchFromRaw(d.data(), { docId: d.id, medicineId, gstRate })
   );
+}
+
+/** Load batches for one medicine from medicineBatches (preferred). */
+export const getMedicineBatches = async (medicineId: string): Promise<StockBatch[]> => {
+  const medicineDoc = await getDoc(doc(db, 'medicines', medicineId));
+  const gstRate = medicineDoc.exists() ? parseGstRate(medicineDoc.data()) : 5;
+  return fetchMedicineBatchDocs(medicineId, gstRate);
 };
 
 /**
@@ -407,7 +406,7 @@ export const loadBatchesForMedicine = async (
   embeddedFallback?: any[],
   gstRate: number = 5
 ): Promise<StockBatch[]> => {
-  const fromCollection = await getMedicineBatches(medicineId);
+  const fromCollection = await fetchMedicineBatchDocs(medicineId, gstRate);
   if (fromCollection.length > 0) return fromCollection;
 
   if (Array.isArray(embeddedFallback) && embeddedFallback.length > 0) {
@@ -469,19 +468,33 @@ async function persistMedicineStockState(
  */
 async function replaceMedicineBatchesDocs(
   medicineId: string,
-  batches: StockBatch[]
+  batches: StockBatch[],
+  /** Batches just loaded for this medicine. Skips a second full batch read. */
+  preloadedExisting?: StockBatch[]
 ): Promise<void> {
-  const existingSnap = await getDocs(
-    query(collection(db, MEDICINE_BATCHES_COLLECTION), where('medicineId', '==', medicineId))
-  );
-
   // Prefer updating in place by batchNumber to keep stable doc ids across merges.
   // A renamed lot keeps its document id so the old row is not deleted and recreated.
   const existingByKey = new Map<string, { id: string; data: Record<string, any> }>();
   const existingIds = new Set<string>();
-  for (const d of existingSnap.docs) {
-    existingByKey.set(batchKey(d.data().batchNumber), { id: d.id, data: d.data() });
-    existingIds.add(d.id);
+  const existingRows: Array<{ id: string; batchNumber: string }> = [];
+
+  if (preloadedExisting) {
+    for (const batch of preloadedExisting) {
+      if (!batch.id) continue;
+      const data = serializeBatchForFirestore(batch, medicineId) as Record<string, any>;
+      existingByKey.set(batchKey(batch.batchNumber), { id: batch.id, data });
+      existingIds.add(batch.id);
+      existingRows.push({ id: batch.id, batchNumber: batch.batchNumber });
+    }
+  } else {
+    const existingSnap = await getDocs(
+      query(collection(db, MEDICINE_BATCHES_COLLECTION), where('medicineId', '==', medicineId))
+    );
+    for (const d of existingSnap.docs) {
+      existingByKey.set(batchKey(d.data().batchNumber), { id: d.id, data: d.data() });
+      existingIds.add(d.id);
+      existingRows.push({ id: d.id, batchNumber: String(d.data().batchNumber || '') });
+    }
   }
 
   const desiredKeys = new Set(batches.map((b) => batchKey(b.batchNumber)));
@@ -499,9 +512,9 @@ async function replaceMedicineBatchesDocs(
   };
 
   // Delete docs whose batch number and document id are both gone.
-  for (const d of existingSnap.docs) {
-    if (!desiredKeys.has(batchKey(d.data().batchNumber)) && !desiredIds.has(d.id)) {
-      batchWriter.delete(d.ref);
+  for (const row of existingRows) {
+    if (!desiredKeys.has(batchKey(row.batchNumber)) && !desiredIds.has(row.id)) {
+      batchWriter.delete(doc(db, MEDICINE_BATCHES_COLLECTION, row.id));
       opCount += 1;
       await flush();
     }
@@ -611,18 +624,20 @@ export async function upsertMedicineBatchesDocs(
   }
 
   const gstRate = parseGstRate(medicineDoc.data());
-  let batches = await loadBatchesForMedicine(
+  const loaded = await loadBatchesForMedicine(
     medicineId,
     medicineDoc.data()?.stockBatches,
     gstRate
   );
+  const existingSnapshot = loaded.map((batch) => ({ ...batch }));
+  let batches = loaded;
 
   for (const op of ops) {
     if (!op.batch?.batchNumber) continue;
     batches = mergeBatchIntoList(batches, op.batch, op.mode, medicineId, gstRate);
   }
 
-  await replaceMedicineBatchesDocs(medicineId, batches);
+  await replaceMedicineBatchesDocs(medicineId, batches, existingSnapshot);
   return batches;
 }
 
