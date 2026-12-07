@@ -445,6 +445,32 @@ service cloud.firestore {
       allow update, delete: if signedIn() && isAdminOrOperations();
     }
 
+    match /so_cash_requests/{requestId} {
+      allow read: if signedIn() && (
+        isAdminOrOperations()
+        || isOffice()
+        || (isSalesOfficer() && resource.data.salesOfficerId == request.auth.uid)
+      );
+      allow create: if signedIn()
+        && isSalesOfficer()
+        && request.resource.data.salesOfficerId == request.auth.uid
+        && request.resource.data.status == 'pending_admin_review'
+        && request.resource.data.lines is list
+        && request.resource.data.totalAmount is number;
+      allow update: if signedIn() && (
+        isAdminOrOperations()
+        || officeCanWrite('receivables')
+        || (
+          isSalesOfficer()
+          && resource.data.salesOfficerId == request.auth.uid
+          && resource.data.status == 'pending_admin_review'
+          && request.resource.data.salesOfficerId == resource.data.salesOfficerId
+          && request.resource.data.status == 'pending_admin_review'
+        )
+      );
+      allow delete: if false;
+    }
+
     match /retailer_registration_requests/{requestId} {
       allow read: if signedIn() && (
         request.auth.uid == resource.data.salesOfficerId
