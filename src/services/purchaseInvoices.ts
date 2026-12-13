@@ -6,7 +6,7 @@ import {
 } from './inventory';
 import { attachLandedCostToBatchData } from '../utils/purchaseInvoiceLandedCost';
 import { attachStandardDiscountToBatchData } from '../utils/orderFulfillmentDiscount';
-import type { QueryConstraint, QueryDocumentSnapshot } from 'firebase/firestore';
+import type { QueryConstraint, QueryDocumentSnapshot, QuerySnapshot } from 'firebase/firestore';
 import { purchaseInvoiceLineBatchKeys, purchaseItemStockBatchNumber } from '../utils/purchaseInvoiceBatch';
 import { resolvedPurchaseAdditionalDiscount } from '../utils/purchaseInvoiceTotals';
 import { createInwardGstSnapshot } from './gstDocuments';
@@ -87,8 +87,18 @@ export const getAllPurchaseInvoices = async (): Promise<PurchaseInvoice[]> => {
   }
 };
 
-/** Bill totals kept for the margin page. Line items are not retained. */
-export type PurchaseInvoiceDiscountHeader = {
+/** One purchase bill for the margin page. Line items are not kept. */
+export type MarginPurchaseBill = {
+  id: string;
+  invoiceDate: Date;
+  amount: number;
+  keys: string[];
+};
+
+function mapDiscountHeader(
+  id: string,
+  data: Record<string, unknown>
+): {
   id: string;
   invoiceDate: Date;
   additionalDiscount?: unknown;
@@ -96,17 +106,7 @@ export type PurchaseInvoiceDiscountHeader = {
   discount?: number;
   taxAmount?: number;
   totalAmount?: number;
-};
-
-export type PurchaseDiscountScan = {
-  headers: PurchaseInvoiceDiscountHeader[];
-  batchKeys: Record<string, string[]>;
-};
-
-function mapDiscountHeader(
-  id: string,
-  data: Record<string, unknown>
-): PurchaseInvoiceDiscountHeader {
+} {
   const raw = data.invoiceDate;
   let invoiceDate = new Date(0);
   if (raw instanceof Date) {
@@ -128,49 +128,106 @@ function mapDiscountHeader(
   };
 }
 
-/**
- * Page through purchase bills and keep only those with an additional discount.
- * `beforeMs` limits the scan to bills older than the margin period. Null scans every bill
- * (All time). Line items are dropped after the batch keys are taken.
- */
-export async function getPurchaseDiscountsBefore(
-  beforeMs: number | null,
-  signal?: AbortSignal
-): Promise<PurchaseDiscountScan> {
+function marginBillFromData(id: string, data: Record<string, unknown>): MarginPurchaseBill {
+  const header = mapDiscountHeader(id, data);
+  return {
+    id,
+    invoiceDate: header.invoiceDate,
+    amount: resolvedPurchaseAdditionalDiscount(header),
+    keys: purchaseInvoiceLineBatchKeys(
+      data.items as Parameters<typeof purchaseInvoiceLineBatchKeys>[0]
+    ),
+  };
+}
+
+async function pagePurchaseBills(
+  constraintsForPage: (cursor: QueryDocumentSnapshot | null) => QueryConstraint[],
+  signal: AbortSignal | undefined,
+  keep: (bill: MarginPurchaseBill) => boolean | 'stop'
+): Promise<MarginPurchaseBill[]> {
   const invoicesCol = collection(db, 'purchaseInvoices');
-  const pageSize = 80;
-  const headers: PurchaseInvoiceDiscountHeader[] = [];
-  const batchKeys: Record<string, string[]> = {};
+  const pageSize = 40;
+  const bills: MarginPurchaseBill[] = [];
   let cursor: QueryDocumentSnapshot | null = null;
 
   for (;;) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const constraints: QueryConstraint[] = [];
-    if (beforeMs != null) {
-      constraints.push(where('invoiceDate', '<', Timestamp.fromMillis(beforeMs)));
-    }
-    constraints.push(orderBy('invoiceDate', 'desc'));
-    if (cursor) constraints.push(startAfter(cursor));
-    constraints.push(limit(pageSize));
-    const snapshot = await getDocs(query(invoicesCol, ...constraints));
+    const snapshot: QuerySnapshot = await getDocs(
+      query(invoicesCol, ...constraintsForPage(cursor), limit(pageSize))
+    );
     if (snapshot.empty) break;
+    let stop = false;
     for (const docSnap of snapshot.docs) {
-      const data = docSnap.data() as Record<string, unknown>;
-      const header = mapDiscountHeader(docSnap.id, data);
-      if (resolvedPurchaseAdditionalDiscount(header) <= 0) continue;
-      headers.push(header);
-      if (beforeMs != null) {
-        batchKeys[docSnap.id] = purchaseInvoiceLineBatchKeys(
-          data.items as Parameters<typeof purchaseInvoiceLineBatchKeys>[0]
-        );
+      const bill = marginBillFromData(docSnap.id, docSnap.data() as Record<string, unknown>);
+      const decision = keep(bill);
+      if (decision === true || decision === 'stop') bills.push(bill);
+      if (decision === 'stop') {
+        stop = true;
+        break;
       }
     }
+    if (stop) break;
     cursor = snapshot.docs[snapshot.docs.length - 1] ?? null;
     if (snapshot.docs.length < pageSize) break;
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
 
-  return { headers, batchKeys };
+  return bills;
+}
+
+/** Purchase bills in [startMs, endMs). Keeps totals and batch keys, not line images. */
+export async function getMarginPurchaseBillsInRange(
+  startMs: number,
+  endMs?: number,
+  signal?: AbortSignal
+): Promise<MarginPurchaseBill[]> {
+  return pagePurchaseBills(
+    (cursor) => {
+      const constraints: QueryConstraint[] = [
+        where('invoiceDate', '>=', Timestamp.fromMillis(startMs)),
+      ];
+      if (endMs != null) constraints.push(where('invoiceDate', '<', Timestamp.fromMillis(endMs)));
+      constraints.push(orderBy('invoiceDate', 'desc'));
+      if (cursor) constraints.push(startAfter(cursor));
+      return constraints;
+    },
+    signal,
+    () => true
+  );
+}
+
+/**
+ * Older purchase bills that still have an additional discount.
+ * `coverKeys` is the sold batches not already claimed by a newer bill.
+ * The scan stops once every one of those batches has been seen.
+ * Null scans every discounted bill (All time, no early stop).
+ */
+export async function getOlderMarginPurchaseBills(
+  beforeMs: number | null,
+  signal?: AbortSignal,
+  coverKeys?: Set<string> | null
+): Promise<MarginPurchaseBill[]> {
+  if (coverKeys && coverKeys.size === 0) return [];
+  const remaining = coverKeys ? new Set(coverKeys) : null;
+  return pagePurchaseBills(
+    (cursor) => {
+      const constraints: QueryConstraint[] = [];
+      if (beforeMs != null) {
+        constraints.push(where('invoiceDate', '<', Timestamp.fromMillis(beforeMs)));
+      }
+      constraints.push(orderBy('invoiceDate', 'desc'));
+      if (cursor) constraints.push(startAfter(cursor));
+      return constraints;
+    },
+    signal,
+    (bill) => {
+      if (bill.amount <= 0) return false;
+      if (!remaining) return true;
+      if (!bill.keys.some((key) => remaining.has(key))) return false;
+      for (const key of bill.keys) remaining.delete(key);
+      return remaining.size === 0 ? 'stop' : true;
+    }
+  );
 }
 
 /** Unpaid / partial purchase bills only — for vendor ledger (not the full collection). */
