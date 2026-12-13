@@ -31,7 +31,7 @@ import {
 import { Search, Visibility, TrendingUp, InfoOutlined } from '@mui/icons-material';
 import { alpha, useTheme } from '@mui/material/styles';
 import { useOrdersInPeriod } from '../hooks/useOrders';
-import { useMedicinesByIds } from '../hooks/useInventory';
+import { useMedicinesForSoldBatches } from '../hooks/useInventory';
 import { useCreditNotesInPeriod } from '../hooks/useCreditNotes';
 import { useExpiryReturnsInPeriod } from '../hooks/useExpiryReturns';
 import { useMarginPurchaseDiscounts } from '../hooks/usePurchaseInvoices';
@@ -42,13 +42,11 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { computeOrderMarginSummary, indexMedicinesById } from '../utils/orderLineMargin';
 import { computeReturnMarginSummary } from '../utils/returnMargin';
 import { coerceToDate, dateInMarginPeriod, type MarginPeriodFilter } from '../utils/marginPeriod';
-import { purchaseInvoiceLineBatchKeys } from '../utils/purchaseInvoiceBatch';
 import { useTableSort } from '../hooks/useTableSort';
 import { SortableTableHeadCell } from '../components/SortableTableHeadCell';
 import { applyDirection, compareAsc, toTimeMs } from '../utils/tableSort';
 import { formatOrderNumberForDisplay } from '../utils/orderDisplay';
 import { isCancelledOrderStatus } from '../utils/orderStatus';
-import { resolvedPurchaseAdditionalDiscount } from '../utils/purchaseInvoiceTotals';
 
 type PeriodFilter = MarginPeriodFilter;
 
@@ -137,33 +135,56 @@ export const MarginReportPage: React.FC = () => {
   const { data: expiryReturns, isLoading: expiryLoading } = useExpiryReturnsInPeriod(periodFilter);
   const booksReady = !ordersLoading && !creditLoading && !expiryLoading;
 
-  const marginMedicineIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const o of orders ?? []) {
-      for (const line of o.medicines ?? []) {
-        if (line.medicineId) ids.add(line.medicineId);
+  const soldBatchRequests = useMemo(() => {
+    if (!booksReady) return undefined;
+    const byMedicine = new Map<string, Set<string>>();
+    const add = (medicineId?: string, batchNumber?: string) => {
+      const id = medicineId?.trim();
+      const batch = batchNumber?.trim();
+      if (!id || !batch) return;
+      const set = byMedicine.get(id) ?? new Set<string>();
+      set.add(batch);
+      byMedicine.set(id, set);
+    };
+    for (const order of orders ?? []) {
+      for (const line of order.medicines ?? []) {
+        const allocations = line.batchAllocations;
+        if (allocations && allocations.length > 0) {
+          for (const allocation of allocations) add(line.medicineId, allocation.batchNumber);
+        } else {
+          add(line.medicineId, line.batchNumber);
+        }
       }
     }
-    for (const cn of creditNotes ?? []) {
-      for (const line of cn.items ?? []) {
-        if (line.medicineId) ids.add(line.medicineId);
-      }
+    for (const note of creditNotes ?? []) {
+      for (const line of note.items ?? []) add(line.medicineId, line.batchNumber);
     }
-    for (const er of expiryReturns ?? []) {
-      for (const line of (er as { items?: Array<{ medicineId?: string }> }).items ?? []) {
-        if (line.medicineId) ids.add(line.medicineId);
-      }
-      const mid = (er as { medicineId?: string }).medicineId;
-      if (mid) ids.add(mid);
+    for (const expiry of expiryReturns ?? []) {
+      for (const line of expiry.items ?? []) add(line.medicineId, line.batchNumber);
     }
-    return [...ids];
-  }, [orders, creditNotes, expiryReturns]);
+    return [...byMedicine.entries()].map(([medicineId, batchNumbers]) => ({
+      medicineId,
+      batchNumbers: [...batchNumbers],
+    }));
+  }, [booksReady, orders, creditNotes, expiryReturns]);
 
-  const { data: medicines, isLoading: medicinesLoading } = useMedicinesByIds(
-    booksReady ? marginMedicineIds : undefined
+  const { data: medicines, isLoading: medicinesLoading } = useMedicinesForSoldBatches(
+    soldBatchRequests
   );
-  const reportReady = booksReady && !medicinesLoading;
-  const { periodQuery, olderQuery } = useMarginPurchaseDiscounts(periodFilter, reportReady);
+
+  const soldBatchKeys = useMemo(() => {
+    if (!orders) return null;
+    const keys = new Set<string>();
+    for (const order of orders) {
+      if (isCancelledOrderStatus(order.status)) continue;
+      if (statusFilter !== 'All' && order.status !== statusFilter) continue;
+      if (!inPeriod(orderDate(order), periodFilter)) continue;
+      for (const key of orderSoldBatchKeys(order)) keys.add(key);
+    }
+    return [...keys];
+  }, [orders, statusFilter, periodFilter]);
+
+  const { periodQuery, olderQuery } = useMarginPurchaseDiscounts(periodFilter, soldBatchKeys);
   const discountPending = periodQuery.isFetching || olderQuery.isFetching;
   const olderDiscountError = olderQuery.isError;
   const medicineById = useMemo(() => indexMedicinesById(medicines), [medicines]);
@@ -268,28 +289,7 @@ export const MarginReportPage: React.FC = () => {
       for (const key of orderSoldBatchKeys(row.order)) soldBatches.add(key);
     }
 
-    const invoices: Array<{
-      id: string;
-      invoiceDate: Date;
-      amount: number;
-      keys: string[];
-    }> = [];
-    for (const invoice of periodQuery.data ?? []) {
-      invoices.push({
-        id: invoice.id,
-        invoiceDate: coerceToDate(invoice.invoiceDate),
-        amount: resolvedPurchaseAdditionalDiscount(invoice),
-        keys: purchaseInvoiceLineBatchKeys(invoice.items),
-      });
-    }
-    for (const invoice of olderQuery.data?.headers ?? []) {
-      invoices.push({
-        id: invoice.id,
-        invoiceDate: invoice.invoiceDate,
-        amount: resolvedPurchaseAdditionalDiscount(invoice),
-        keys: olderQuery.data?.batchKeys[invoice.id] ?? [],
-      });
-    }
+    const invoices = [...(periodQuery.data ?? []), ...(olderQuery.data ?? [])];
     invoices.sort((a, b) => b.invoiceDate.getTime() - a.invoiceDate.getTime());
 
     let total = 0;
@@ -347,7 +347,12 @@ export const MarginReportPage: React.FC = () => {
   const pageCount = Math.max(1, Math.ceil(sortedRows.length / rowsPerPage));
 
   if (ordersLoading || creditLoading || expiryLoading || medicinesLoading) {
-    return <Loading message="Loading margin report..." />;
+    const message = ordersLoading
+      ? 'Loading orders for this period...'
+      : medicinesLoading
+        ? 'Loading costs for the batches that were sold...'
+        : 'Loading returns for this period...';
+    return <Loading message={message} />;
   }
 
   const returnLines = returnSummary.lines;
@@ -495,8 +500,8 @@ export const MarginReportPage: React.FC = () => {
                   ? periodFilter === 'all' || periodQuery.isFetching
                     ? 'Calculating purchase discounts…'
                     : 'Adding older purchase bills…'
-                  : olderDiscountError
-                    ? 'Older purchase bills could not be loaded. Showing this period only.'
+                  : periodQuery.isError || olderDiscountError
+                    ? 'Some purchase bills could not be loaded. Discount total may be short.'
                     : `${summary.invoiceAdditionalDiscountCount} purchase bill${
                         summary.invoiceAdditionalDiscountCount === 1 ? '' : 's'
                       }, including older bills for these sales`}

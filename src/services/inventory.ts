@@ -797,6 +797,143 @@ export const getMedicinesByIdsWithBatches = async (
   return results;
 };
 
+export type SoldBatchRequest = {
+  medicineId: string;
+  batchNumbers: string[];
+};
+
+/** Medicine id, GST, and only the stock lots named in `requests` (margin report). */
+export type SoldBatchMedicine = {
+  id: string;
+  gstRate: number;
+  stockBatches: StockBatch[];
+};
+
+async function mapPool<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let next = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      await worker(items[index]);
+    }
+  });
+  await Promise.all(runners);
+}
+
+function isMissingIndexError(error: unknown): boolean {
+  const code = (error as { code?: string })?.code ?? '';
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return code === 'failed-precondition' || /index/i.test(message);
+}
+
+/**
+ * Margin only needs the lots that were sold, not every batch on those medicines.
+ * Falls back to a full batch read for those medicines if the batch-number index is missing.
+ */
+export const getMedicinesForSoldBatches = async (
+  requests: SoldBatchRequest[]
+): Promise<SoldBatchMedicine[]> => {
+  const batchesByMedicine = new Map<string, Set<string>>();
+  for (const request of requests) {
+    const medicineId = request.medicineId?.trim();
+    if (!medicineId) continue;
+    const set = batchesByMedicine.get(medicineId) ?? new Set<string>();
+    for (const batchNumber of request.batchNumbers) {
+      const trimmed = batchNumber.trim();
+      if (trimmed) set.add(trimmed);
+    }
+    if (set.size > 0) batchesByMedicine.set(medicineId, set);
+  }
+  const medicineIds = [...batchesByMedicine.keys()];
+  if (medicineIds.length === 0) return [];
+
+  const gstById = new Map<string, number>();
+  const embeddedById = new Map<string, StockBatch[]>();
+  const masterChunks: string[][] = [];
+  for (let i = 0; i < medicineIds.length; i += 30) {
+    masterChunks.push(medicineIds.slice(i, i + 30));
+  }
+  await mapPool(masterChunks, 6, async (chunk) => {
+    const snap = await getDocs(
+      query(collection(db, 'medicines'), where(documentId(), 'in', chunk))
+    );
+    for (const row of snap.docs) {
+      const data = row.data();
+      const gstRate = parseGstRate(data);
+      gstById.set(row.id, gstRate);
+      const wanted = batchesByMedicine.get(row.id);
+      if (!wanted || !Array.isArray(data.stockBatches)) continue;
+      const matched = data.stockBatches.filter((batch: { batchNumber?: string }) =>
+        wanted.has(String(batch.batchNumber || '').trim())
+      );
+      if (matched.length === 0) continue;
+      embeddedById.set(
+        row.id,
+        matched.map((batch: { id?: string }) =>
+          parseStockBatchFromRaw(batch, { docId: batch.id, medicineId: row.id, gstRate })
+        )
+      );
+    }
+  });
+
+  const foundBatches = new Map<string, StockBatch[]>();
+  const jobs: Array<{ medicineId: string; batchNumbers: string[] }> = [];
+  for (const [medicineId, batchNumbers] of batchesByMedicine) {
+    const list = [...batchNumbers];
+    for (let i = 0; i < list.length; i += 30) {
+      jobs.push({ medicineId, batchNumbers: list.slice(i, i + 30) });
+    }
+  }
+
+  try {
+    await mapPool(jobs, 12, async (job) => {
+      const snap = await getDocs(
+        query(
+          collection(db, MEDICINE_BATCHES_COLLECTION),
+          where('medicineId', '==', job.medicineId),
+          where('batchNumber', 'in', job.batchNumbers)
+        )
+      );
+      const gstRate = gstById.get(job.medicineId) ?? 5;
+      const list = foundBatches.get(job.medicineId) ?? [];
+      for (const row of snap.docs) {
+        list.push(
+          parseStockBatchFromRaw(row.data(), {
+            docId: row.id,
+            medicineId: job.medicineId,
+            gstRate,
+          })
+        );
+      }
+      foundBatches.set(job.medicineId, list);
+    });
+  } catch (error) {
+    if (!isMissingIndexError(error)) throw error;
+    console.warn('Sold-batch query unavailable, loading batches by medicine:', error);
+    const full = await getMedicinesByIdsWithBatches(medicineIds);
+    return full.map((medicine) => ({
+      id: medicine.id,
+      gstRate: medicine.gstRate ?? gstById.get(medicine.id) ?? 5,
+      stockBatches: medicine.stockBatches ?? [],
+    }));
+  }
+
+  return medicineIds
+    .filter((id) => gstById.has(id) || foundBatches.has(id))
+    .map((id) => ({
+      id,
+      gstRate: gstById.get(id) ?? 5,
+      stockBatches:
+        (foundBatches.get(id)?.length ? foundBatches.get(id) : embeddedById.get(id)) ?? [],
+    }));
+};
+
 export const updateMedicineStock = async (
   medicineId: string,
   updates: {

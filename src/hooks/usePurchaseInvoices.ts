@@ -2,7 +2,8 @@ import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tansta
 import { useMemo } from 'react';
 import { 
   getAllPurchaseInvoices,
-  getPurchaseDiscountsBefore,
+  getOlderMarginPurchaseBills,
+  getMarginPurchaseBillsInRange,
   getPayablePurchaseInvoices,
   getPurchaseInvoicesByVendor,
   getPurchaseInvoicesInRange,
@@ -38,25 +39,66 @@ export const usePurchaseInvoices = (options?: { enabled?: boolean }) => {
   });
 };
 
+function coverKey(keys: string[]): string {
+  const sorted = [...keys].sort();
+  let hash = 2166136261;
+  for (const key of sorted) {
+    for (let i = 0; i < key.length; i += 1) {
+      hash ^= key.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    hash ^= 0xff;
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${(hash >>> 0).toString(16)}:${sorted.length}`;
+}
+
 /**
  * Margin additional discount.
- * This month / last month loads only that month's bills first, then older discounted bills.
- * The report does not wait on the full purchase-invoice catalog.
+ * This month / last month reads that month's bills first.
+ * Older bills are read only until every sold batch not already on a newer bill is matched.
+ * `soldBatchKeys` null means the orders are not loaded yet.
  */
-export const useMarginPurchaseDiscounts = (period: MarginPeriodFilter, scanOlder: boolean) => {
+export const useMarginPurchaseDiscounts = (
+  period: MarginPeriodFilter,
+  soldBatchKeys: string[] | null
+) => {
   const range = marginPeriodRange(period);
   const periodQuery = useQuery({
-    queryKey: ['marginPurchaseDiscountsInPeriod', range?.startMs ?? null, range?.endMs ?? null],
-    queryFn: () => getPurchaseInvoicesInRange(range!.startMs, range?.endMs),
+    queryKey: ['marginPurchaseBillsInPeriod', range?.startMs ?? null, range?.endMs ?? null],
+    queryFn: ({ signal }) => getMarginPurchaseBillsInRange(range!.startMs, range?.endMs, signal),
     enabled: range != null,
     staleTime: 5 * 60 * 1000,
     refetchOnMount: false,
     refetchOnWindowFocus: false,
   });
+  const uncoveredKeys = useMemo(() => {
+    if (soldBatchKeys == null) return null;
+    if (range != null && !periodQuery.isSuccess) return null;
+    const remaining = new Set(soldBatchKeys);
+    const periodBills = [...(periodQuery.data ?? [])].sort(
+      (a, b) => b.invoiceDate.getTime() - a.invoiceDate.getTime()
+    );
+    for (const bill of periodBills) {
+      if (!bill.keys.some((key) => remaining.has(key))) continue;
+      for (const key of bill.keys) remaining.delete(key);
+    }
+    return [...remaining];
+  }, [soldBatchKeys, range, periodQuery.isSuccess, periodQuery.data]);
+  const fullHistory = range == null;
   const olderQuery = useQuery({
-    queryKey: ['marginOlderPurchaseDiscounts', range?.startMs ?? 'all'],
-    queryFn: ({ signal }) => getPurchaseDiscountsBefore(range?.startMs ?? null, signal),
-    enabled: scanOlder,
+    queryKey: [
+      'marginOlderPurchaseBills',
+      range?.startMs ?? 'all',
+      fullHistory ? 'all-discounted' : uncoveredKeys ? coverKey(uncoveredKeys) : 'wait',
+    ],
+    queryFn: ({ signal }) =>
+      getOlderMarginPurchaseBills(
+        range?.startMs ?? null,
+        signal,
+        fullHistory ? null : new Set(uncoveredKeys ?? [])
+      ),
+    enabled: fullHistory ? soldBatchKeys != null : uncoveredKeys != null,
     staleTime: 5 * 60 * 1000,
     refetchOnMount: false,
     refetchOnWindowFocus: false,
