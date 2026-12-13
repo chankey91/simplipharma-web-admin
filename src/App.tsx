@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { createBrowserRouter, RouterProvider, Navigate, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ThemeProvider, createTheme } from '@mui/material/styles';
@@ -11,68 +11,79 @@ import { ConnectionGate } from './components/ConnectionGate';
 import { Loading } from './components/Loading';
 import { Layout } from './components/Layout';
 import { LoginPage } from './pages/Login';
-import { DashboardPage } from './pages/Dashboard';
-import { StoresPage } from './pages/Stores';
-import { RetailerDetailsPage } from './pages/RetailerDetails';
-import { VendorsPage } from './pages/Vendors';
-import { OrdersPage } from './pages/Orders';
-import { OrderDetailsPage } from './pages/OrderDetails';
-import { OrderShortfallsPage } from './pages/OrderShortfalls';
-import { PurchaseInvoicesPage } from './pages/PurchaseInvoices';
-import { PurchaseShortListPage } from './pages/PurchaseShortList';
-import { PurchaseOrderDraftsPage } from './pages/PurchaseOrderDrafts';
-import { CreatePurchaseInvoicePage } from './pages/CreatePurchaseInvoice';
-import { PurchaseInvoiceDetailsPage } from './pages/PurchaseInvoiceDetails';
-import { PurchaseInvoiceIngestPage } from './pages/PurchaseInvoiceIngest';
-import { InventoryPage } from './pages/Inventory';
-import { StockUpdatePage } from './pages/StockUpdate';
-import { MedicineDetailsPage } from './pages/MedicineDetails';
-import { InvoicesPage } from './pages/Invoices';
-import { BannersPage } from './pages/Banners';
-import { OffersPage } from './pages/Offers';
-import { SalesOfficersPage } from './pages/SalesOfficers';
-import { AreaManagersPage } from './pages/AreaManagers';
-import { SoVisitsPage } from './pages/SoVisits';
-import { DailyPerformancePage } from './pages/DailyPerformance';
-import { PerformancePage } from './pages/Performance';
-import { NrxRegisterPage } from './pages/NrxRegister';
-import { OperationsUsersPage } from './pages/OperationsUsers';
-import { OperationsPage } from './pages/Operations';
-import { PendingRetailersPage } from './pages/PendingRetailers';
-import { ExpiryReturnsPage } from './pages/ExpiryReturns';
-import { OrderReturnsPage } from './pages/OrderReturns';
-import { ProductDemandsPage } from './pages/ProductDemandsPage';
-import { CreditNotesPage } from './pages/CreditNotes';
-import { MarginReportPage } from './pages/MarginReport';
-import { OfferMarginListPage } from './pages/OfferMarginList';
-import { RetailerIncentivesPage } from './pages/RetailerIncentives';
-import { RetailerDiscountSalesPage } from './pages/RetailerDiscountSales';
-import { StoreReceivablesPage } from './pages/StoreReceivables';
-import { SoReceivablesPage } from './pages/SoReceivables';
-import { StoreLedgerPage } from './pages/StoreLedger';
-import { VendorLedgerPage } from './pages/VendorLedger';
-import { AccountsPage } from './pages/Accounts';
-import { PaymentRequestsPage } from './pages/PaymentRequests';
-import { SoCashPage } from './pages/SoCash';
-import { SupportTicketsPage } from './pages/SupportTickets';
-import { IncidentsPage } from './pages/Incidents';
-import { HomeFeedPage } from './pages/HomeFeed';
-import { RetailerAppPage } from './pages/RetailerApp';
-import { PurchaseListsPage } from './pages/PurchaseLists';
-import { PurchaseKpisPage } from './pages/PurchaseKpis';
-import { LiveStocksPage } from './pages/LiveStocks';
-import { PurchaseReturnsPage } from './pages/PurchaseReturns';
-import { CreatePurchaseReturnPage } from './pages/CreatePurchaseReturn';
-import { PurchaseReturnDetailsPage } from './pages/PurchaseReturnDetails';
-import { MedicineDemandPage } from './pages/MedicineDemand';
 import { brandColors } from './theme/brand';
-import { GstDashboardPage } from './pages/gst/GstDashboard';
-import { GstSettingsPage } from './pages/gst/GstSettings';
-import { GstGstr1Page } from './pages/gst/GstGstr1';
-import { GstGstr3bPage } from './pages/gst/GstGstr3b';
-import { GstItcPage } from './pages/gst/GstItc';
-import { GstEinvoicePage } from './pages/gst/GstEinvoice';
-import { GstSlabReportPage } from './pages/gst/GstSlabReport';
+
+const page = (loader: () => Promise<Record<string, unknown>>, name: string) =>
+  lazy(async () => {
+    const mod = await loader();
+    const component = mod[name];
+    if (typeof component !== 'function') {
+      throw new Error(`Page export ${name} was not found`);
+    }
+    return { default: component as React.ComponentType };
+  });
+
+const DashboardPage = page(() => import('./pages/Dashboard'), 'DashboardPage');
+const StoresPage = page(() => import('./pages/Stores'), 'StoresPage');
+const RetailerDetailsPage = page(() => import('./pages/RetailerDetails'), 'RetailerDetailsPage');
+const VendorsPage = page(() => import('./pages/Vendors'), 'VendorsPage');
+const OrdersPage = page(() => import('./pages/Orders'), 'OrdersPage');
+const OrderDetailsPage = page(() => import('./pages/OrderDetails'), 'OrderDetailsPage');
+const OrderShortfallsPage = page(() => import('./pages/OrderShortfalls'), 'OrderShortfallsPage');
+const PurchaseInvoicesPage = page(() => import('./pages/PurchaseInvoices'), 'PurchaseInvoicesPage');
+const PurchaseShortListPage = page(() => import('./pages/PurchaseShortList'), 'PurchaseShortListPage');
+const PurchaseOrderDraftsPage = page(() => import('./pages/PurchaseOrderDrafts'), 'PurchaseOrderDraftsPage');
+const CreatePurchaseInvoicePage = page(() => import('./pages/CreatePurchaseInvoice'), 'CreatePurchaseInvoicePage');
+const PurchaseInvoiceDetailsPage = page(() => import('./pages/PurchaseInvoiceDetails'), 'PurchaseInvoiceDetailsPage');
+const PurchaseInvoiceIngestPage = page(() => import('./pages/PurchaseInvoiceIngest'), 'PurchaseInvoiceIngestPage');
+const InventoryPage = page(() => import('./pages/Inventory'), 'InventoryPage');
+const StockUpdatePage = page(() => import('./pages/StockUpdate'), 'StockUpdatePage');
+const MedicineDetailsPage = page(() => import('./pages/MedicineDetails'), 'MedicineDetailsPage');
+const InvoicesPage = page(() => import('./pages/Invoices'), 'InvoicesPage');
+const BannersPage = page(() => import('./pages/Banners'), 'BannersPage');
+const OffersPage = page(() => import('./pages/Offers'), 'OffersPage');
+const SalesOfficersPage = page(() => import('./pages/SalesOfficers'), 'SalesOfficersPage');
+const AreaManagersPage = page(() => import('./pages/AreaManagers'), 'AreaManagersPage');
+const SoVisitsPage = page(() => import('./pages/SoVisits'), 'SoVisitsPage');
+const DailyPerformancePage = page(() => import('./pages/DailyPerformance'), 'DailyPerformancePage');
+const PerformancePage = page(() => import('./pages/Performance'), 'PerformancePage');
+const NrxRegisterPage = page(() => import('./pages/NrxRegister'), 'NrxRegisterPage');
+const OperationsUsersPage = page(() => import('./pages/OperationsUsers'), 'OperationsUsersPage');
+const OperationsPage = page(() => import('./pages/Operations'), 'OperationsPage');
+const PendingRetailersPage = page(() => import('./pages/PendingRetailers'), 'PendingRetailersPage');
+const ExpiryReturnsPage = page(() => import('./pages/ExpiryReturns'), 'ExpiryReturnsPage');
+const OrderReturnsPage = page(() => import('./pages/OrderReturns'), 'OrderReturnsPage');
+const ProductDemandsPage = page(() => import('./pages/ProductDemandsPage'), 'ProductDemandsPage');
+const CreditNotesPage = page(() => import('./pages/CreditNotes'), 'CreditNotesPage');
+const MarginReportPage = page(() => import('./pages/MarginReport'), 'MarginReportPage');
+const OfferMarginListPage = page(() => import('./pages/OfferMarginList'), 'OfferMarginListPage');
+const RetailerIncentivesPage = page(() => import('./pages/RetailerIncentives'), 'RetailerIncentivesPage');
+const RetailerDiscountSalesPage = page(() => import('./pages/RetailerDiscountSales'), 'RetailerDiscountSalesPage');
+const StoreReceivablesPage = page(() => import('./pages/StoreReceivables'), 'StoreReceivablesPage');
+const SoReceivablesPage = page(() => import('./pages/SoReceivables'), 'SoReceivablesPage');
+const StoreLedgerPage = page(() => import('./pages/StoreLedger'), 'StoreLedgerPage');
+const VendorLedgerPage = page(() => import('./pages/VendorLedger'), 'VendorLedgerPage');
+const AccountsPage = page(() => import('./pages/Accounts'), 'AccountsPage');
+const PaymentRequestsPage = page(() => import('./pages/PaymentRequests'), 'PaymentRequestsPage');
+const SoCashPage = page(() => import('./pages/SoCash'), 'SoCashPage');
+const SupportTicketsPage = page(() => import('./pages/SupportTickets'), 'SupportTicketsPage');
+const IncidentsPage = page(() => import('./pages/Incidents'), 'IncidentsPage');
+const HomeFeedPage = page(() => import('./pages/HomeFeed'), 'HomeFeedPage');
+const RetailerAppPage = page(() => import('./pages/RetailerApp'), 'RetailerAppPage');
+const PurchaseListsPage = page(() => import('./pages/PurchaseLists'), 'PurchaseListsPage');
+const PurchaseKpisPage = page(() => import('./pages/PurchaseKpis'), 'PurchaseKpisPage');
+const LiveStocksPage = page(() => import('./pages/LiveStocks'), 'LiveStocksPage');
+const PurchaseReturnsPage = page(() => import('./pages/PurchaseReturns'), 'PurchaseReturnsPage');
+const CreatePurchaseReturnPage = page(() => import('./pages/CreatePurchaseReturn'), 'CreatePurchaseReturnPage');
+const PurchaseReturnDetailsPage = page(() => import('./pages/PurchaseReturnDetails'), 'PurchaseReturnDetailsPage');
+const MedicineDemandPage = page(() => import('./pages/MedicineDemand'), 'MedicineDemandPage');
+const GstDashboardPage = page(() => import('./pages/gst/GstDashboard'), 'GstDashboardPage');
+const GstSettingsPage = page(() => import('./pages/gst/GstSettings'), 'GstSettingsPage');
+const GstGstr1Page = page(() => import('./pages/gst/GstGstr1'), 'GstGstr1Page');
+const GstGstr3bPage = page(() => import('./pages/gst/GstGstr3b'), 'GstGstr3bPage');
+const GstItcPage = page(() => import('./pages/gst/GstItc'), 'GstItcPage');
+const GstEinvoicePage = page(() => import('./pages/gst/GstEinvoice'), 'GstEinvoicePage');
+const GstSlabReportPage = page(() => import('./pages/gst/GstSlabReport'), 'GstSlabReportPage');
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -126,7 +137,9 @@ const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) =
 
 const withLayout = (page: React.ReactNode) => (
   <ProtectedRoute>
-    <Layout>{page}</Layout>
+    <Layout>
+      <Suspense fallback={<Loading message="Loading page..." />}>{page}</Suspense>
+    </Layout>
   </ProtectedRoute>
 );
 
