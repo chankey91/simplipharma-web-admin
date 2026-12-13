@@ -235,12 +235,11 @@ export const CreatePurchaseInvoicePage: React.FC = () => {
     notes: '',
     additionalDiscount: '',
   });
-  // Do not scan every purchase invoice here. That download was blocking the page for
-  // half a minute while a line was added. Batch fields on the medicine still prefill the line.
+  // Gift icon and scheme prefill need the last purchase per product. Loaded in the
+  // background so saving a line does not wait on the invoice history.
   const { lastPurchaseByMedicineId, nrNrxByMedicineId } = useVendorLastPurchases(
     undefined,
-    undefined,
-    { enabled: false }
+    isEditMode ? editInvoiceId : undefined
   );
 
   const [items, setItems] = useState<PurchaseInvoiceItem[]>([]);
