@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   getAllMedicines,
@@ -5,6 +6,8 @@ import {
   getMedicineById,
   getMedicineBatches,
   getMedicinesByIdsWithBatches,
+  getMedicinesForSoldBatches,
+  type SoldBatchRequest,
   updateMedicineStock,
   addStockBatch,
   setStockBatchQuantity,
@@ -62,6 +65,39 @@ export const useMedicinesByIds = (
     enabled: (options?.enabled ?? true) && idsReady,
     staleTime: options?.fresh ? 0 : 2 * 60 * 1000,
     refetchOnMount: options?.fresh ? 'always' : false,
+    refetchOnWindowFocus: false,
+  });
+};
+
+function soldBatchKey(requests: SoldBatchRequest[]): string {
+  const parts = requests
+    .map((request) => {
+      const batches = [...new Set(request.batchNumbers.map((batch) => batch.trim()).filter(Boolean))].sort();
+      return `${request.medicineId}:${batches.join('|')}`;
+    })
+    .sort();
+  let hash = 2166136261;
+  for (const part of parts) {
+    for (let i = 0; i < part.length; i += 1) {
+      hash ^= part.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+  }
+  return `${(hash >>> 0).toString(16)}:${parts.length}`;
+}
+
+/** Stock lots that were actually sold. Does not download every batch on those medicines. */
+export const useMedicinesForSoldBatches = (requests: SoldBatchRequest[] | undefined) => {
+  const requestKey = useMemo(
+    () => (requests ? soldBatchKey(requests) : ''),
+    [requests]
+  );
+  return useQuery({
+    queryKey: ['medicines', 'soldBatches', requestKey],
+    queryFn: () => getMedicinesForSoldBatches(requests ?? []),
+    enabled: requests !== undefined,
+    staleTime: 2 * 60 * 1000,
+    refetchOnMount: false,
     refetchOnWindowFocus: false,
   });
 };
