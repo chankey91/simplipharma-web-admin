@@ -131,12 +131,11 @@ export const MarginReportPage: React.FC = () => {
   // Scope the orders query to the selected period so "this month"/"last month"
   // don't download the entire orders history.
   const { data: orders, isLoading: ordersLoading } = useOrdersInPeriod(periodFilter);
-  const { data: creditNotes, isLoading: creditLoading } = useCreditNotesInPeriod(periodFilter);
-  const { data: expiryReturns, isLoading: expiryLoading } = useExpiryReturnsInPeriod(periodFilter);
-  const booksReady = !ordersLoading && !creditLoading && !expiryLoading;
+  const { data: creditNotes } = useCreditNotesInPeriod(periodFilter);
+  const { data: expiryReturns } = useExpiryReturnsInPeriod(periodFilter);
 
   const soldBatchRequests = useMemo(() => {
-    if (!booksReady) return undefined;
+    if (ordersLoading || !orders) return undefined;
     const byMedicine = new Map<string, Set<string>>();
     const add = (medicineId?: string, batchNumber?: string) => {
       const id = medicineId?.trim();
@@ -166,7 +165,7 @@ export const MarginReportPage: React.FC = () => {
       medicineId,
       batchNumbers: [...batchNumbers],
     }));
-  }, [booksReady, orders, creditNotes, expiryReturns]);
+  }, [ordersLoading, orders, creditNotes, expiryReturns]);
 
   const { data: medicines, isLoading: medicinesLoading } = useMedicinesForSoldBatches(
     soldBatchRequests
@@ -346,13 +345,16 @@ export const MarginReportPage: React.FC = () => {
   const paginatedRows = sortedRows.slice((page - 1) * rowsPerPage, page * rowsPerPage);
   const pageCount = Math.max(1, Math.ceil(sortedRows.length / rowsPerPage));
 
-  if (ordersLoading || creditLoading || expiryLoading || medicinesLoading) {
-    const message = ordersLoading
-      ? 'Loading orders for this period...'
-      : medicinesLoading
-        ? 'Loading costs for the batches that were sold...'
-        : 'Loading returns for this period...';
-    return <Loading message={message} />;
+  if (ordersLoading || medicinesLoading) {
+    return (
+      <Loading
+        message={
+          ordersLoading
+            ? 'Loading orders for this period...'
+            : 'Loading costs for the batches that were sold...'
+        }
+      />
+    );
   }
 
   const returnLines = returnSummary.lines;

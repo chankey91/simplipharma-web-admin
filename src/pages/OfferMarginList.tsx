@@ -21,11 +21,9 @@ import * as XLSX from 'xlsx';
 import { useNavigate } from 'react-router-dom';
 import { Loading } from '../components/Loading';
 import { SortableTableHeadCell } from '../components/SortableTableHeadCell';
-import { useOrdersInPeriod } from '../hooks/useOrders';
-import { usePurchaseInvoices } from '../hooks/usePurchaseInvoices';
-import { useMedicinesByIds } from '../hooks/useInventory';
+import { useReportOrders } from '../hooks/useOrders';
+import { useOfferMarginInvoices } from '../hooks/usePurchaseInvoices';
 import { useTableSort } from '../hooks/useTableSort';
-import { indexMedicinesById } from '../utils/orderLineMargin';
 import {
   aggregateOfferMargin,
   formatSchemePer10,
@@ -58,42 +56,25 @@ export const OfferMarginListPage: React.FC = () => {
   const [page, setPage] = useState(1);
   const { sortKey, sortDirection, requestSort } = useTableSort('margin', 'desc');
 
-  const { data: orders, isLoading: ordersLoading } = useOrdersInPeriod('all');
-  const { data: invoices, isLoading: invoicesLoading } = usePurchaseInvoices();
+  const [orderCount, setOrderCount] = useState(0);
+  const [invoiceCount, setInvoiceCount] = useState(0);
+  const { data: orders, isLoading: ordersLoading } = useReportOrders(setOrderCount);
+  const { data: invoices, isLoading: invoicesLoading } = useOfferMarginInvoices(setInvoiceCount);
   const booksReady = !ordersLoading && !invoicesLoading;
-
-  const medicineIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const order of orders ?? []) {
-      for (const line of order.medicines ?? []) {
-        if (line.medicineId) ids.add(line.medicineId);
-      }
-    }
-    for (const invoice of invoices ?? []) {
-      for (const item of invoice.items ?? []) {
-        if (item.medicineId) ids.add(item.medicineId);
-      }
-    }
-    return [...ids];
-  }, [orders, invoices]);
-
-  const { data: medicines, isLoading: medicinesLoading } = useMedicinesByIds(
-    booksReady ? medicineIds : undefined
-  );
 
   const extraPct = Number(extraDiscount);
   const extra = Number.isFinite(extraPct) ? extraPct : 0;
   const minSoldQty = Math.max(0, Number(minSold) || 0);
 
   const rows = useMemo(() => {
-    if (!booksReady || medicinesLoading) return [];
-    const aggregated = aggregateOfferMargin(invoices ?? [], orders ?? [], indexMedicinesById(medicines));
+    if (!booksReady) return [];
+    const aggregated = aggregateOfferMargin(invoices ?? [], orders ?? [], new Map());
     const q = search.trim().toLowerCase();
     return aggregated
       .map((row) => toOfferMarginView(row, extra))
       .filter((row) => row.marginPct !== null && row.soldQty >= minSoldQty)
       .filter((row) => !q || row.name.toLowerCase().includes(q));
-  }, [booksReady, medicinesLoading, invoices, orders, medicines, extra, minSoldQty, search]);
+  }, [booksReady, invoices, orders, extra, minSoldQty, search]);
 
   const sorted = useMemo(() => {
     const value = (row: OfferMarginView): string | number | null => {
@@ -226,9 +207,17 @@ export const OfferMarginListPage: React.FC = () => {
         </Grid>
       </Grid>
 
-      {!booksReady || medicinesLoading ? <Loading message="Building product averages..." /> : null}
+      {!booksReady ? (
+        <Loading
+          message={
+            ordersLoading
+              ? `Loading sales${orderCount ? ` (${orderCount.toLocaleString('en-IN')})` : ''}...`
+              : `Loading purchase bills${invoiceCount ? ` (${invoiceCount.toLocaleString('en-IN')})` : ''}...`
+          }
+        />
+      ) : null}
 
-      {booksReady && !medicinesLoading ? (
+      {booksReady ? (
         <>
           <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 1 }}>
             <Typography variant="body2" color="text.secondary">

@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient, keepPreviousData } from '@tansta
 import { useMemo } from 'react';
 import { 
   getAllPurchaseInvoices,
+  getOfferMarginInvoices,
   getOlderMarginPurchaseBills,
   getMarginPurchaseBillsInRange,
   getPayablePurchaseInvoices,
@@ -26,6 +27,17 @@ import { getPurchaseInvoiceAmountTotal } from '../services/dashboardAggregations
 import { PurchaseInvoice } from '../types';
 import { marginPeriodRange, type MarginPeriodFilter } from '../utils/marginPeriod';
 import { buildLastPurchaseByMedicineId, buildMedicineNrNrxFlags } from '../utils/vendorLastPurchase';
+
+/** Offer list: purchase lines only, paged, without QR images. */
+export const useOfferMarginInvoices = (onProgress?: (count: number) => void) => {
+  return useQuery({
+    queryKey: ['offerMarginInvoices'],
+    queryFn: ({ signal }) => getOfferMarginInvoices(onProgress, signal),
+    staleTime: 5 * 60 * 1000,
+    refetchOnMount: false,
+    refetchOnWindowFocus: false,
+  });
+};
 
 export const usePurchaseInvoices = (options?: { enabled?: boolean }) => {
   return useQuery({

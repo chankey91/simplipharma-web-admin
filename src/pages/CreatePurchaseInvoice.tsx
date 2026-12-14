@@ -63,6 +63,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { SellingFirmField } from '../components/SellingFirmField';
 import { DEFAULT_SELLING_FIRM_ID } from '../constants/sellingFirms';
+import { SAVE_PURCHASE_LINE_QR } from '../constants/purchaseLineQr';
 import { Loading } from '../components/Loading';
 import { Breadcrumbs } from '../components/Breadcrumbs';
 import QRCode from 'qrcode';
@@ -1039,19 +1040,22 @@ export const CreatePurchaseInvoicePage: React.FC = () => {
       batchNumber,
       receivedBatchNumber: String(currentItem.receivedBatchNumber || '').trim() || undefined,
     });
-    const qrData = JSON.stringify({
-      medicineId,
-      medicineName: currentItem.medicineName,
-      batchNumber: stockBatchForQr,
-      expiryDate: format(expiryDate, 'MM/yy'),
-      quantity,
-      freeQuantity,
-      schemePaidQty,
-      schemeFreeQty,
-      purchasePrice,
-      mrp: currentItem.mrp ? (typeof currentItem.mrp === 'number' ? currentItem.mrp : parseFloat(String(currentItem.mrp))) : undefined,
-    });
-    const qrCode = await generateQRCode(qrData);
+    let qrCode: string | undefined;
+    if (SAVE_PURCHASE_LINE_QR) {
+      const qrData = JSON.stringify({
+        medicineId,
+        medicineName: currentItem.medicineName,
+        batchNumber: stockBatchForQr,
+        expiryDate: format(expiryDate, 'MM/yy'),
+        quantity,
+        freeQuantity,
+        schemePaidQty,
+        schemeFreeQty,
+        purchasePrice,
+        mrp: currentItem.mrp ? (typeof currentItem.mrp === 'number' ? currentItem.mrp : parseFloat(String(currentItem.mrp))) : undefined,
+      });
+      qrCode = (await generateQRCode(qrData)) || undefined;
+    }
 
     const receivedBatchNumber = String(currentItem.receivedBatchNumber || '').trim();
     const newItem: PurchaseInvoiceItem = {
