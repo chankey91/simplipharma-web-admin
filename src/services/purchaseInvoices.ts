@@ -8,6 +8,7 @@ import { attachLandedCostToBatchData } from '../utils/purchaseInvoiceLandedCost'
 import { attachStandardDiscountToBatchData } from '../utils/orderFulfillmentDiscount';
 import type { QueryConstraint, QueryDocumentSnapshot, QuerySnapshot } from 'firebase/firestore';
 import { purchaseInvoiceLineBatchKeys, purchaseItemStockBatchNumber } from '../utils/purchaseInvoiceBatch';
+import { SAVE_PURCHASE_LINE_QR } from '../constants/purchaseLineQr';
 import { resolvedPurchaseAdditionalDiscount } from '../utils/purchaseInvoiceTotals';
 import { createInwardGstSnapshot } from './gstDocuments';
 import { isAlternateSellingFirm } from '../constants/sellingFirms';
@@ -35,8 +36,59 @@ function mapVendorPayments(raw: unknown): VendorInvoicePayment[] | undefined {
   });
 }
 
+const qrStripQueue = new Map<string, Record<string, unknown>[]>();
+let qrStripRunning = false;
+
+function lineWithoutStoredQr(item: Record<string, unknown>): Record<string, unknown> {
+  if (!item.qrCode) return item;
+  const { qrCode: _qr, ...rest } = item;
+  return rest;
+}
+
+/** Drop saved QR pictures from older bills so the next read does not download them. */
+function queueStripStoredPurchaseLineQr(id: string, items: unknown): void {
+  if (SAVE_PURCHASE_LINE_QR || !id || !Array.isArray(items)) return;
+  const hasQr = items.some(
+    (item) => item && typeof item === 'object' && Boolean((item as { qrCode?: unknown }).qrCode)
+  );
+  if (!hasQr) return;
+  qrStripQueue.set(
+    id,
+    items.map((item) =>
+      item && typeof item === 'object'
+        ? lineWithoutStoredQr(item as Record<string, unknown>)
+        : {}
+    )
+  );
+  void drainStoredPurchaseLineQr();
+}
+
+async function drainStoredPurchaseLineQr(): Promise<void> {
+  if (qrStripRunning) return;
+  qrStripRunning = true;
+  try {
+    while (qrStripQueue.size > 0) {
+      const next = qrStripQueue.entries().next().value as
+        | [string, Record<string, unknown>[]]
+        | undefined;
+      if (!next) break;
+      const [id, items] = next;
+      qrStripQueue.delete(id);
+      try {
+        await updateDoc(doc(db, 'purchaseInvoices', id), { items });
+      } catch (error) {
+        console.warn('Could not remove stored purchase-line QR', id, error);
+      }
+    }
+  } finally {
+    qrStripRunning = false;
+    if (qrStripQueue.size > 0) void drainStoredPurchaseLineQr();
+  }
+}
+
 function mapPurchaseInvoiceDoc(docSnap: { id: string; data: () => Record<string, unknown> }): PurchaseInvoice {
   const data = docSnap.data();
+  queueStripStoredPurchaseLineQr(docSnap.id, data.items);
   return {
     id: docSnap.id,
     ...data,
@@ -47,8 +99,9 @@ function mapPurchaseInvoiceDoc(docSnap: { id: string; data: () => Record<string,
     items:
       (data.items as unknown[])?.map((item: unknown) => {
         const it = item as Record<string, unknown>;
+        const { qrCode: _qr, ...withoutQr } = it;
         return {
-          ...it,
+          ...(SAVE_PURCHASE_LINE_QR ? it : withoutQr),
           mfgDate: (it.mfgDate as { toDate?: () => Date })?.toDate?.() || undefined,
           expiryDate: (it.expiryDate as { toDate?: () => Date })?.toDate?.() || undefined,
           mrp:
@@ -66,6 +119,68 @@ function mapPurchaseInvoiceDoc(docSnap: { id: string; data: () => Record<string,
         };
       }) || [],
   } as PurchaseInvoice;
+}
+
+/** Purchase lines for the offer-margin list. QR images and payments are not kept. */
+export async function getOfferMarginInvoices(
+  onProgress?: (count: number) => void,
+  signal?: AbortSignal
+): Promise<PurchaseInvoice[]> {
+  const invoicesCol = collection(db, 'purchaseInvoices');
+  const pageSize = 40;
+  const invoices: PurchaseInvoice[] = [];
+  let cursor: QueryDocumentSnapshot | null = null;
+
+  for (;;) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const constraints: QueryConstraint[] = [orderBy('invoiceDate', 'desc')];
+    if (cursor) constraints.push(startAfter(cursor));
+    constraints.push(limit(pageSize));
+    const snapshot: QuerySnapshot = await getDocs(query(invoicesCol, ...constraints));
+    if (snapshot.empty) break;
+    for (const docSnap of snapshot.docs) {
+      const data = docSnap.data() as Record<string, unknown>;
+      const rawItems = Array.isArray(data.items) ? data.items : [];
+      queueStripStoredPurchaseLineQr(docSnap.id, rawItems);
+      invoices.push({
+        id: docSnap.id,
+        invoiceNumber: String(data.invoiceNumber || ''),
+        vendorId: String(data.vendorId || ''),
+        vendorName: String(data.vendorName || ''),
+        invoiceDate:
+          (data.invoiceDate as { toDate?: () => Date })?.toDate?.() || new Date(),
+        items: rawItems.map((item) => {
+          const it = item as Record<string, unknown>;
+          return {
+            medicineId: String(it.medicineId || ''),
+            medicineName: String(it.medicineName || ''),
+            batchNumber: String(it.batchNumber || ''),
+            receivedBatchNumber: it.receivedBatchNumber
+              ? String(it.receivedBatchNumber)
+              : undefined,
+            quantity: Number(it.quantity) || 0,
+            freeQuantity: Number(it.freeQuantity) || 0,
+            purchasePrice: Number(it.purchasePrice) || 0,
+            discountPercentage: Number(it.discountPercentage) || 0,
+            unitPrice: Number(it.unitPrice) || 0,
+            totalAmount: Number(it.totalAmount) || 0,
+            expiryDate: (it.expiryDate as { toDate?: () => Date })?.toDate?.(),
+            gstRate: Number(it.gstRate) || undefined,
+            mrp: Number(it.mrp) || undefined,
+          };
+        }),
+        subTotal: Number(data.subTotal) || 0,
+        taxAmount: Number(data.taxAmount) || 0,
+        totalAmount: Number(data.totalAmount) || 0,
+      } as PurchaseInvoice);
+    }
+    onProgress?.(invoices.length);
+    cursor = snapshot.docs[snapshot.docs.length - 1] ?? null;
+    if (snapshot.docs.length < pageSize) break;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  return invoices;
 }
 
 export const getAllPurchaseInvoices = async (): Promise<PurchaseInvoice[]> => {
@@ -129,6 +244,7 @@ function mapDiscountHeader(
 }
 
 function marginBillFromData(id: string, data: Record<string, unknown>): MarginPurchaseBill {
+  queueStripStoredPurchaseLineQr(id, data.items);
   const header = mapDiscountHeader(id, data);
   return {
     id,
@@ -461,7 +577,7 @@ export const createPurchaseInvoice = async (
     if (item.discountPercentage !== undefined && item.discountPercentage !== null) {
       cleanedItem.discountPercentage = item.discountPercentage;
     }
-    if (item.qrCode) {
+    if (SAVE_PURCHASE_LINE_QR && item.qrCode) {
       cleanedItem.qrCode = item.qrCode;
     }
     if (item.nonReturnable === true) {
@@ -773,7 +889,7 @@ export const updatePurchaseInvoice = async (
       if (item.discountPercentage !== undefined && item.discountPercentage !== null) {
         cleanedItem.discountPercentage = item.discountPercentage;
       }
-      if (item.qrCode) {
+      if (SAVE_PURCHASE_LINE_QR && item.qrCode) {
         cleanedItem.qrCode = item.qrCode;
       }
       if (item.nonReturnable === true) {

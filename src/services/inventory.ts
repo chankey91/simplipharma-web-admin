@@ -853,11 +853,56 @@ export const getMedicinesForSoldBatches = async (
   const medicineIds = [...batchesByMedicine.keys()];
   if (medicineIds.length === 0) return [];
 
+  const foundBatches = new Map<string, StockBatch[]>();
+  const jobs: Array<{ medicineId: string; batchNumbers: string[] }> = [];
+  for (const [medicineId, batchNumbers] of batchesByMedicine) {
+    const list = [...batchNumbers];
+    for (let i = 0; i < list.length; i += 30) {
+      jobs.push({ medicineId, batchNumbers: list.slice(i, i + 30) });
+    }
+  }
+
+  try {
+    await mapPool(jobs, 12, async (job) => {
+      const snap = await getDocs(
+        query(
+          collection(db, MEDICINE_BATCHES_COLLECTION),
+          where('medicineId', '==', job.medicineId),
+          where('batchNumber', 'in', job.batchNumbers)
+        )
+      );
+      const list = foundBatches.get(job.medicineId) ?? [];
+      for (const row of snap.docs) {
+        const raw = row.data();
+        const gstRate = parseGstRate(raw);
+        list.push(
+          parseStockBatchFromRaw(raw, {
+            docId: row.id,
+            medicineId: job.medicineId,
+            gstRate,
+          })
+        );
+      }
+      foundBatches.set(job.medicineId, list);
+    });
+  } catch (error) {
+    if (!isMissingIndexError(error)) throw error;
+    console.warn('Sold-batch query unavailable, loading batches by medicine:', error);
+    const full = await getMedicinesByIdsWithBatches(medicineIds);
+    return full.map((medicine) => ({
+      id: medicine.id,
+      gstRate: medicine.gstRate ?? 5,
+      stockBatches: medicine.stockBatches ?? [],
+    }));
+  }
+
+  // Medicine master docs are large. Read one only when the sold lot is not in medicineBatches.
+  const missingIds = medicineIds.filter((id) => !(foundBatches.get(id)?.length));
   const gstById = new Map<string, number>();
   const embeddedById = new Map<string, StockBatch[]>();
   const masterChunks: string[][] = [];
-  for (let i = 0; i < medicineIds.length; i += 30) {
-    masterChunks.push(medicineIds.slice(i, i + 30));
+  for (let i = 0; i < missingIds.length; i += 30) {
+    masterChunks.push(missingIds.slice(i, i + 30));
   }
   await mapPool(masterChunks, 6, async (chunk) => {
     const snap = await getDocs(
@@ -882,56 +927,12 @@ export const getMedicinesForSoldBatches = async (
     }
   });
 
-  const foundBatches = new Map<string, StockBatch[]>();
-  const jobs: Array<{ medicineId: string; batchNumbers: string[] }> = [];
-  for (const [medicineId, batchNumbers] of batchesByMedicine) {
-    const list = [...batchNumbers];
-    for (let i = 0; i < list.length; i += 30) {
-      jobs.push({ medicineId, batchNumbers: list.slice(i, i + 30) });
-    }
-  }
-
-  try {
-    await mapPool(jobs, 12, async (job) => {
-      const snap = await getDocs(
-        query(
-          collection(db, MEDICINE_BATCHES_COLLECTION),
-          where('medicineId', '==', job.medicineId),
-          where('batchNumber', 'in', job.batchNumbers)
-        )
-      );
-      const gstRate = gstById.get(job.medicineId) ?? 5;
-      const list = foundBatches.get(job.medicineId) ?? [];
-      for (const row of snap.docs) {
-        list.push(
-          parseStockBatchFromRaw(row.data(), {
-            docId: row.id,
-            medicineId: job.medicineId,
-            gstRate,
-          })
-        );
-      }
-      foundBatches.set(job.medicineId, list);
-    });
-  } catch (error) {
-    if (!isMissingIndexError(error)) throw error;
-    console.warn('Sold-batch query unavailable, loading batches by medicine:', error);
-    const full = await getMedicinesByIdsWithBatches(medicineIds);
-    return full.map((medicine) => ({
-      id: medicine.id,
-      gstRate: medicine.gstRate ?? gstById.get(medicine.id) ?? 5,
-      stockBatches: medicine.stockBatches ?? [],
-    }));
-  }
-
-  return medicineIds
-    .filter((id) => gstById.has(id) || foundBatches.has(id))
-    .map((id) => ({
-      id,
-      gstRate: gstById.get(id) ?? 5,
-      stockBatches:
-        (foundBatches.get(id)?.length ? foundBatches.get(id) : embeddedById.get(id)) ?? [],
-    }));
+  return medicineIds.map((id) => ({
+    id,
+    gstRate: gstById.get(id) ?? 5,
+    stockBatches:
+      (foundBatches.get(id)?.length ? foundBatches.get(id) : embeddedById.get(id)) ?? [],
+  }));
 };
 
 export const updateMedicineStock = async (
