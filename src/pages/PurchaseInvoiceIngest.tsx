@@ -101,6 +101,7 @@ import {
 } from '../services/medicineSearch';
 import type { MedicineResolveOption } from '../services/medicineResolution';
 import QRCode from 'qrcode';
+import { SAVE_PURCHASE_LINE_QR } from '../constants/purchaseLineQr';
 
 const EXPIRY_MM_YY_HELPER = 'Format: MM/YY (e.g., 12/25)';
 
@@ -1717,20 +1718,22 @@ export const PurchaseInvoiceIngestPage: React.FC = () => {
             : undefined;
         const receivedBatchNumber = String(line.receivedBatchNumber || '').trim();
         const stockBatchForQr = receivedBatchNumber || String(line.batchNumber || '').trim();
-        const qrCode = await QRCode.toDataURL(
-          JSON.stringify({
-            medicineId,
-            medicineName,
-            batchNumber: stockBatchForQr,
-            invoiceNumber,
-            quantity,
-            freeQuantity,
-            schemePaidQty,
-            schemeFreeQty,
-            purchasePrice,
-            mrp,
-          })
-        );
+        const qrCode = SAVE_PURCHASE_LINE_QR
+          ? await QRCode.toDataURL(
+              JSON.stringify({
+                medicineId,
+                medicineName,
+                batchNumber: stockBatchForQr,
+                invoiceNumber,
+                quantity,
+                freeQuantity,
+                schemePaidQty,
+                schemeFreeQty,
+                purchasePrice,
+                mrp,
+              })
+            )
+          : undefined;
         items.push({
           medicineId,
           medicineName,

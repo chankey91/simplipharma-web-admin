@@ -1,5 +1,5 @@
-import { collection, getDocs, doc, updateDoc, query, orderBy, limit, Timestamp, db, getDoc, where, writeBatch, getUserProfile, addDoc } from './firebase';
-import { deleteField } from 'firebase/firestore';
+import { collection, getDocs, doc, updateDoc, query, orderBy, limit, startAfter, Timestamp, db, getDoc, where, writeBatch, getUserProfile, addDoc } from './firebase';
+import { deleteField, type QueryConstraint, type QueryDocumentSnapshot } from 'firebase/firestore';
 import { Order, OrderStatus, OrderTimelineEvent, OrderMedicine, Medicine, PurchaseInvoice, Payment, PaymentMethod, PaymentRequestCreditApplication } from '../types';
 import {
   reduceStockBatchesFromMedicine,
@@ -302,6 +302,40 @@ export const getAllOrders = async (): Promise<Order[]> => {
       return dateB.getTime() - dateA.getTime();
     });
   }
+};
+
+/** All orders for margin / offer lists. Pages so one snapshot is not the whole history, and drops timeline. */
+export const getReportOrders = async (
+  onProgress?: (count: number) => void
+): Promise<Order[]> => {
+  const ordersCol = collection(db, 'orders');
+  const pageSize = 60;
+  const orders: Order[] = [];
+  let cursor: QueryDocumentSnapshot | null = null;
+
+  for (;;) {
+    const constraints: QueryConstraint[] = [orderBy('orderDate', 'desc')];
+    if (cursor) constraints.push(startAfter(cursor));
+    constraints.push(limit(pageSize));
+    const snapshot = await getDocs(query(ordersCol, ...constraints));
+    if (snapshot.empty) break;
+    for (const docSnap of snapshot.docs) {
+      const data = docSnap.data();
+      const { timeline: _timeline, fulfillmentDraft: _draft, ...rest } = data;
+      orders.push({
+        id: docSnap.id,
+        ...rest,
+        orderDate: data.orderDate?.toDate?.() || new Date(),
+        timeline: [],
+      } as unknown as Order);
+    }
+    onProgress?.(orders.length);
+    cursor = snapshot.docs[snapshot.docs.length - 1] ?? null;
+    if (snapshot.docs.length < pageSize) break;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+
+  return orders;
 };
 
 /**

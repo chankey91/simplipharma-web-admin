@@ -8,6 +8,7 @@ import {
 } from '../services/orderSearch';
 import { 
   getAllOrders, 
+  getReportOrders,
   getOrdersByStatuses,
   getOrdersInRange,
   getOrderPaymentStatuses,
@@ -120,6 +121,17 @@ export const useOrdersByStatuses = (
  * date-range query so the Margin report doesn't scan the entire orders history;
  * "all" still loads everything (unavoidable for an all-time report).
  */
+/** All orders for the offer list, paged, without order timelines. */
+export const useReportOrders = (onProgress?: (count: number) => void) => {
+  return useQuery({
+    queryKey: ['reportOrders'],
+    queryFn: () => getReportOrders(onProgress),
+    staleTime: 5 * 60 * 1000,
+    refetchOnMount: false,
+    refetchOnWindowFocus: false,
+  });
+};
+
 export const useOrdersInPeriod = (period: 'this_month' | 'last_month' | 'all') => {
   const range = useMemo(() => {
     const now = new Date();
@@ -137,7 +149,7 @@ export const useOrdersInPeriod = (period: 'this_month' | 'last_month' | 'all') =
 
   return useQuery({
     queryKey: ['ordersInPeriod', period, range?.startMs ?? null, range?.endMs ?? null],
-    queryFn: () => (range ? getOrdersInRange(range.startMs, range.endMs) : getAllOrders()),
+    queryFn: () => (range ? getOrdersInRange(range.startMs, range.endMs) : getReportOrders()),
     staleTime: 2 * 60 * 1000,
     refetchOnWindowFocus: false,
   });
