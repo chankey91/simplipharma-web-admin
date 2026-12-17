@@ -141,12 +141,39 @@ export const exportPendingOrdersByStore = async (
   XLSX.writeFile(wb, `${filename}-${dateStr}.xlsx`);
 };
 
+/** Excel rejects any cell longer than this. */
+const EXCEL_CELL_TEXT_MAX = 32767;
+
 function demandImageUrl(raw: unknown): string {
   if (typeof raw === 'string') return raw.trim();
   if (raw && typeof raw === 'object' && 'url' in raw) {
     return String((raw as { url?: unknown }).url || '').trim();
   }
   return '';
+}
+
+/** Web links only. Demand photos are often a JPEG data URL, which is far longer than one Excel cell. */
+function excelImageLink(raw: unknown): string {
+  const url = demandImageUrl(raw);
+  if (!/^https?:\/\//i.test(url) || url.length > EXCEL_CELL_TEXT_MAX) return '';
+  return url;
+}
+
+function joinExcelLinks(urls: Iterable<string>): string {
+  const parts: string[] = [];
+  let length = 0;
+  for (const url of urls) {
+    const extra = (parts.length ? 2 : 0) + url.length;
+    if (length + extra > EXCEL_CELL_TEXT_MAX) break;
+    parts.push(url);
+    length += extra;
+  }
+  return parts.join(', ');
+}
+
+function excelCell(value: string | number): string | number {
+  if (typeof value !== 'string' || value.length <= EXCEL_CELL_TEXT_MAX) return value;
+  return value.slice(0, EXCEL_CELL_TEXT_MAX);
 }
 
 async function loadDemandImageUrls(demandIds: Iterable<string>): Promise<Map<string, string>> {
@@ -159,7 +186,7 @@ async function loadDemandImageUrls(demandIds: Iterable<string>): Promise<Map<str
         query(collection(db, 'product_demands'), where(documentId(), 'in', chunk))
       );
       for (const item of snap.docs) {
-        const imageUrl = demandImageUrl(item.data().imageUrl ?? item.data().image ?? item.data().photoUrl);
+        const imageUrl = excelImageLink(item.data().imageUrl ?? item.data().image ?? item.data().photoUrl);
         if (imageUrl) urls.set(item.id, imageUrl);
       }
     } catch (error) {
@@ -210,7 +237,7 @@ export const exportPendingOrdersProductSummary = async (
           manufacturer: med.manufacturer || 'N/A',
           packaging: resolvePackaging(med),
           productId: med.productId?.trim() || '',
-          imageUrl: med.imageUrl?.trim() || '',
+          imageUrl: excelImageLink(med.imageUrl),
           stock: typeof med.stock === 'number' ? med.stock : med.currentStock ?? 0,
         });
       }
@@ -255,7 +282,7 @@ export const exportPendingOrdersProductSummary = async (
       const packaging = medInfo?.packaging || medicine.requestedUnit?.trim() || '—';
       const qty = medicine.quantity || 0;
 
-      const linePhoto = demandImageUrl(medicine.imageUrl);
+      const linePhoto = excelImageLink(medicine.imageUrl);
       const demandId = medicine.productDemandId?.trim() || '';
       const existing = productAggregate.get(key);
       if (existing) {
@@ -337,7 +364,7 @@ export const exportPendingOrdersProductSummary = async (
       row.totalQty,
       row.stock,
       formatPurchaseSchemeLabel(lastPurchase?.schemePaidQty, lastPurchase?.schemeFreeQty),
-      [...row.demandImageUrls].join(', '),
+      joinExcelLinks(row.demandImageUrls),
       row.productImageUrl,
       formatBestDiscountVendorLabel(best),
       row.manufacturer,
@@ -346,7 +373,7 @@ export const exportPendingOrdersProductSummary = async (
       p3,
       p4,
       p5,
-    ]);
+    ].map(excelCell));
   });
 
   const wb = XLSX.utils.book_new();
