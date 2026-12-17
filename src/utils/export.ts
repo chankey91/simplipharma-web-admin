@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import ExcelJS from 'exceljs';
 import { Order, User } from '../types';
 import { isAwaitingFulfillmentStatus } from './orderStatus';
 import { getMedicineById, getMedicinesByIdsWithBatches } from '../services/inventory';
@@ -152,48 +153,159 @@ function demandImageUrl(raw: unknown): string {
   return '';
 }
 
-/** Web links only. Demand photos are often a JPEG data URL, which is far longer than one Excel cell. */
-function excelImageLink(raw: unknown): string {
-  const url = demandImageUrl(raw);
-  if (!/^https?:\/\//i.test(url) || url.length > EXCEL_CELL_TEXT_MAX) return '';
-  return url;
+/** Catalog `imageUrl` is one link, or several links separated by commas. Use the first. */
+function firstCatalogImage(raw: unknown): string {
+  const value = demandImageUrl(raw);
+  if (!value || value.startsWith('data:')) return value;
+  return value.split(',').map((part) => part.trim()).find(Boolean) || '';
 }
 
-function joinExcelLinks(urls: Iterable<string>): string {
-  const parts: string[] = [];
-  let length = 0;
-  for (const url of urls) {
-    const extra = (parts.length ? 2 : 0) + url.length;
-    if (length + extra > EXCEL_CELL_TEXT_MAX) break;
-    parts.push(url);
-    length += extra;
+/** Shrink a photo so it can sit in one Excel cell. A raw demand photo is too long to store as text. */
+async function excelThumbnail(
+  src: string
+): Promise<{ base64: string; extension: 'jpeg' | 'png' } | null> {
+  const raw = src.trim();
+  if (!raw) return null;
+  let url = raw;
+  if (!url.startsWith('data:') && !/^https?:/i.test(url)) {
+    url = `data:image/jpeg;base64,${url}`;
   }
-  return parts.join(', ');
+  if (/^https?:/i.test(url)) {
+    try {
+      const response = await fetch(url);
+      if (response.ok) {
+        const blob = await response.blob();
+        url = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('photo'));
+          reader.readAsDataURL(blob);
+        });
+      }
+    } catch {
+      // The image element can still decode a URL the bucket allows.
+    }
+  }
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('photo'));
+      if (!url.startsWith('data:')) el.crossOrigin = 'anonymous';
+      el.src = url;
+    });
+    const max = 96;
+    const scale = Math.min(max / img.width, max / img.height, 1);
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return embeddedOriginal(url);
+    ctx.drawImage(img, 0, 0, width, height);
+    const encoded = canvas.toDataURL('image/jpeg', 0.72);
+    const comma = encoded.indexOf(',');
+    return comma >= 0 ? { base64: encoded.slice(comma + 1), extension: 'jpeg' } : null;
+  } catch {
+    return embeddedOriginal(url);
+  }
+}
+
+function namesClose(a: string, b: string): boolean {
+  const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const left = norm(a);
+  const right = norm(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const shorter = left.length <= right.length ? left : right;
+  const longer = left.length <= right.length ? right : left;
+  if (shorter.length < 6 || !longer.startsWith(shorter)) return false;
+  return longer.length === shorter.length || longer[shorter.length] === ' ';
+}
+
+type DemandPhoto = {
+  id: string;
+  imageUrl: string;
+  productName: string;
+  fulfilledName: string;
+  fulfilledMedicineId: string;
+  orderId: string;
+};
+
+async function loadDemandPhotos(orderIds: string[], demandIds: string[]): Promise<DemandPhoto[]> {
+  const photos: DemandPhoto[] = [];
+  const seen = new Set<string>();
+  const take = (id: string, data: Record<string, unknown>) => {
+    if (seen.has(id)) return;
+    const imageUrl = demandImageUrl(data.imageUrl ?? data.image ?? data.photoUrl);
+    if (!imageUrl) return;
+    seen.add(id);
+    photos.push({
+      id,
+      imageUrl,
+      productName: String(data.productName || ''),
+      fulfilledName: String(data.fulfilledMedicineName || ''),
+      fulfilledMedicineId: String(data.fulfilledMedicineId || ''),
+      orderId: String(data.orderId || ''),
+    });
+  };
+
+  const runChunks = async (ids: string[], field: 'orderId' | 'id') => {
+    const unique = [...new Set(ids.map((id) => id.trim()).filter(Boolean))];
+    for (let i = 0; i < unique.length; i += 10) {
+      const chunk = unique.slice(i, i + 10);
+      try {
+        const snap = await getDocs(
+          query(
+            collection(db, 'product_demands'),
+            where(field === 'id' ? documentId() : 'orderId', 'in', chunk)
+          )
+        );
+        snap.docs.forEach((item) => take(item.id, item.data() as Record<string, unknown>));
+      } catch (error) {
+        console.warn('Product summary: demand photo lookup failed', error);
+      }
+    }
+  };
+
+  await runChunks(orderIds, 'orderId');
+  await runChunks(
+    demandIds.filter((id) => !seen.has(id)),
+    'id'
+  );
+  return photos;
+}
+
+function demandPhotoForRow(
+  row: { medicineId: string; medicineName: string; demandIds: Set<string>; orderIds: Set<string> },
+  photos: DemandPhoto[]
+): string {
+  for (const photo of photos) {
+    if (row.demandIds.has(photo.id)) return photo.imageUrl;
+  }
+  for (const photo of photos) {
+    const sameOrder = Boolean(photo.orderId) && row.orderIds.has(photo.orderId);
+    const sameMedicine = Boolean(row.medicineId) && photo.fulfilledMedicineId === row.medicineId;
+    const sameName =
+      namesClose(row.medicineName, photo.productName) || namesClose(row.medicineName, photo.fulfilledName);
+    if (sameMedicine && sameOrder) return photo.imageUrl;
+    if (sameOrder && sameName) return photo.imageUrl;
+  }
+  return '';
+}
+
+function embeddedOriginal(url: string): { base64: string; extension: 'jpeg' | 'png' } | null {
+  const match = url.trim().match(/^data:image\/(png|jpe?g)(?:;[^,]*)?;base64,([\s\S]+)$/i);
+  if (!match) return null;
+  const base64 = match[2].replace(/\s+/g, '');
+  if (base64.length < 20) return null;
+  return { base64, extension: match[1].toLowerCase() === 'png' ? 'png' : 'jpeg' };
 }
 
 function excelCell(value: string | number): string | number {
   if (typeof value !== 'string' || value.length <= EXCEL_CELL_TEXT_MAX) return value;
   return value.slice(0, EXCEL_CELL_TEXT_MAX);
-}
-
-async function loadDemandImageUrls(demandIds: Iterable<string>): Promise<Map<string, string>> {
-  const urls = new Map<string, string>();
-  const unique = [...new Set([...demandIds].map((id) => id.trim()).filter(Boolean))];
-  for (let i = 0; i < unique.length; i += 30) {
-    const chunk = unique.slice(i, i + 30);
-    try {
-      const snap = await getDocs(
-        query(collection(db, 'product_demands'), where(documentId(), 'in', chunk))
-      );
-      for (const item of snap.docs) {
-        const imageUrl = excelImageLink(item.data().imageUrl ?? item.data().image ?? item.data().photoUrl);
-        if (imageUrl) urls.set(item.id, imageUrl);
-      }
-    } catch (error) {
-      console.warn('Product summary: demand photo lookup failed', error);
-    }
-  }
-  return urls;
 }
 
 function productAggregateKey(medicine: Order['medicines'][number]): string {
@@ -237,7 +349,7 @@ export const exportPendingOrdersProductSummary = async (
           manufacturer: med.manufacturer || 'N/A',
           packaging: resolvePackaging(med),
           productId: med.productId?.trim() || '',
-          imageUrl: excelImageLink(med.imageUrl),
+          imageUrl: firstCatalogImage(med.imageUrl),
           stock: typeof med.stock === 'number' ? med.stock : med.currentStock ?? 0,
         });
       }
@@ -269,8 +381,9 @@ export const exportPendingOrdersProductSummary = async (
       totalQty: number;
       stock: number | '';
       productImageUrl: string;
-      demandImageUrls: Set<string>;
+      demandImageUrl: string;
       demandIds: Set<string>;
+      orderIds: Set<string>;
     }
   >();
 
@@ -282,12 +395,13 @@ export const exportPendingOrdersProductSummary = async (
       const packaging = medInfo?.packaging || medicine.requestedUnit?.trim() || '—';
       const qty = medicine.quantity || 0;
 
-      const linePhoto = excelImageLink(medicine.imageUrl);
+      const linePhoto = demandImageUrl(medicine.imageUrl);
       const demandId = medicine.productDemandId?.trim() || '';
       const existing = productAggregate.get(key);
       if (existing) {
         existing.totalQty += qty;
-        if (linePhoto) existing.demandImageUrls.add(linePhoto);
+        existing.orderIds.add(order.id);
+        if (linePhoto && !existing.demandImageUrl) existing.demandImageUrl = linePhoto;
         if (demandId) existing.demandIds.add(demandId);
       } else {
         productAggregate.set(key, {
@@ -299,21 +413,22 @@ export const exportPendingOrdersProductSummary = async (
           totalQty: qty,
           stock: medInfo ? medInfo.stock : '',
           productImageUrl: medInfo?.imageUrl || '',
-          demandImageUrls: new Set(linePhoto ? [linePhoto] : []),
+          demandImageUrl: linePhoto,
           demandIds: new Set(demandId ? [demandId] : []),
+          orderIds: new Set(order.id ? [order.id] : []),
         });
       }
     }
   }
 
-  const demandImageById = await loadDemandImageUrls(
-    [...productAggregate.values()].flatMap((row) => [...row.demandIds])
+  const aggregateRows = [...productAggregate.values()];
+  const demandPhotos = await loadDemandPhotos(
+    aggregateRows.flatMap((row) => [...row.orderIds]),
+    aggregateRows.flatMap((row) => [...row.demandIds])
   );
-  for (const row of productAggregate.values()) {
-    for (const demandId of row.demandIds) {
-      const imageUrl = demandImageById.get(demandId);
-      if (imageUrl) row.demandImageUrls.add(imageUrl);
-    }
+  for (const row of aggregateRows) {
+    if (row.demandImageUrl) continue;
+    row.demandImageUrl = demandPhotoForRow(row, demandPhotos);
   }
 
   const rows = Array.from(productAggregate.values()).sort((a, b) =>
@@ -336,8 +451,7 @@ export const exportPendingOrdersProductSummary = async (
       'Total Quantity',
       'Stock',
       'Last Scheme',
-      'Demand Image',
-      'Product Image',
+      'Image',
       'Best Discount Vendor',
       'Manufacturer',
       'P1 Vendor',
@@ -364,8 +478,7 @@ export const exportPendingOrdersProductSummary = async (
       row.totalQty,
       row.stock,
       formatPurchaseSchemeLabel(lastPurchase?.schemePaidQty, lastPurchase?.schemeFreeQty),
-      joinExcelLinks(row.demandImageUrls),
-      row.productImageUrl,
+      '',
       formatBestDiscountVendorLabel(best),
       row.manufacturer,
       p1,
@@ -376,32 +489,55 @@ export const exportPendingOrdersProductSummary = async (
     ].map(excelCell));
   });
 
-  const wb = XLSX.utils.book_new();
-  const ws = XLSX.utils.aoa_to_sheet(excelData);
-
-  ws['!cols'] = [
-    { wch: 6 },
-    { wch: 16 },
-    { wch: 40 },
-    { wch: 18 },
-    { wch: 14 },
-    { wch: 12 },
-    { wch: 16 },
-    { wch: 40 },
-    { wch: 40 },
-    { wch: 36 },
-    { wch: 30 },
-    { wch: 28 },
-    { wch: 28 },
-    { wch: 28 },
-    { wch: 28 },
-    { wch: 28 },
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Product Summary');
+  ws.columns = [
+    { width: 6 },
+    { width: 16 },
+    { width: 40 },
+    { width: 18 },
+    { width: 16, alignment: { horizontal: 'center', vertical: 'middle' } },
+    { width: 12, alignment: { horizontal: 'center', vertical: 'middle' } },
+    { width: 16 },
+    { width: 14 },
+    { width: 36 },
+    { width: 30 },
+    { width: 28 },
+    { width: 28 },
+    { width: 28 },
+    { width: 28 },
+    { width: 28 },
   ];
+  const header = ws.addRow(excelData[0]);
+  header.font = { bold: true };
+  const imageColumn = 7;
 
-  XLSX.utils.book_append_sheet(wb, ws, 'Product Summary');
+  for (let index = 0; index < rows.length; index += 1) {
+    const excelRow = ws.addRow(excelData[index + 1]);
+    const src = rows[index].demandImageUrl || rows[index].productImageUrl;
+    const thumb = src ? await excelThumbnail(src) : null;
+    if (!thumb) continue;
+    excelRow.height = 48;
+    const imageId = wb.addImage({ base64: thumb.base64, extension: thumb.extension });
+    const rowIndex = excelRow.number - 1;
+    ws.addImage(imageId, {
+      tl: { col: imageColumn, row: rowIndex },
+      ext: { width: 60, height: 60 },
+      editAs: 'oneCell',
+    });
+  }
 
   const dateStr = istDateStampCompact();
-  XLSX.writeFile(wb, `${filename}-${dateStr}.xlsx`);
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `${filename}-${dateStr}.xlsx`;
+  link.click();
+  URL.revokeObjectURL(url);
 };
 
 /**
