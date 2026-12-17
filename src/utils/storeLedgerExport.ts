@@ -134,7 +134,29 @@ export function buildStoreLedgerPdfBlob(ledger: StoreLedgerResult): {
   }
   if (ledger.storeGstNumber !== '—') centerText(`GSTIN: ${ledger.storeGstNumber}`, 8);
   centerText(`${periodFmt(ledger.fromDate)} to ${periodFmt(ledger.toDate)}`, 8);
-  y += 2;
+  y += 3;
+
+  const formatPdfCurrency = (n: number) =>
+    `Rs. ${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const summary = [
+    ['Opening', formatPdfCurrency(ledger.openingBalance)],
+    ['Total debit', formatPdfCurrency(ledger.totalDebit)],
+    ['Total credit', formatPdfCurrency(ledger.totalCredit)],
+    ['Closing', formatPdfCurrency(ledger.closingBalance)],
+  ] as const;
+  const summaryColW = usableWidth / summary.length;
+  pdf.setFontSize(8);
+  summary.forEach(([label, value], index) => {
+    const x = margin + index * summaryColW;
+    pdf.setFont('helvetica', 'normal');
+    pdf.setTextColor(90);
+    pdf.text(label, x, y);
+    pdf.setFont('helvetica', 'bold');
+    pdf.setTextColor(0);
+    pdf.text(value, x, y + 4);
+  });
+  pdf.setTextColor(0);
+  y += 10;
 
   drawTableHeader();
 
