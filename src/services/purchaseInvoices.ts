@@ -18,6 +18,7 @@ import {
   refreshLastPurchasePricesAfterInvoiceDeleted,
   syncLastPurchasePricesForInvoice,
 } from './lastPurchasePrice';
+import { syncOpenOrderPurchaseAvailabilitySafe } from './orderPurchaseAvailability';
 
 function mapVendorPayments(raw: unknown): VendorInvoicePayment[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -799,6 +800,8 @@ export const createPurchaseInvoice = async (
     console.error('Failed to store last purchase price on products:', error);
   }
 
+  await syncOpenOrderPurchaseAvailabilitySafe(invoiceData.items.map((item) => item.medicineId));
+
   onProgress?.({
     phase: 'done',
     current: invoiceData.items.length,
@@ -1241,6 +1244,11 @@ export const updatePurchaseInvoiceWithStock = async (
     stockSyncErrors.push(`Last purchase price was not updated on the product: ${msg}`);
   }
 
+  await syncOpenOrderPurchaseAvailabilitySafe([
+    ...(existing.items || []).map((item) => item.medicineId),
+    ...invoiceData.items.map((item) => item.medicineId),
+  ]);
+
   onProgress?.({
     phase: 'done',
     current: invoiceData.items.length,
@@ -1276,6 +1284,8 @@ export const deletePurchaseInvoice = async (
     const msg = error instanceof Error ? error.message : String(error);
     stockSyncErrors.push(`Last purchase price was not restored on the product: ${msg}`);
   }
+
+  await syncOpenOrderPurchaseAvailabilitySafe((existing.items || []).map((item) => item.medicineId));
 
   return { stockSyncErrors };
 };

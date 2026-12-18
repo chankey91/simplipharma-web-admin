@@ -556,6 +556,7 @@ export async function markOrdersPickedUp(orderIds: string[], updatedBy: string):
   const ids = [...new Set(orderIds.map((id) => id.trim()).filter(Boolean))];
   let marked = 0;
   const chunkSize = 400;
+  const medicineIds = new Set<string>();
   for (let i = 0; i < ids.length; i += chunkSize) {
     const slice = ids.slice(i, i + chunkSize);
     const snaps = await Promise.all(slice.map((id) => getDoc(doc(db, 'orders', id))));
@@ -563,8 +564,22 @@ export async function markOrdersPickedUp(orderIds: string[], updatedBy: string):
     let count = 0;
     for (const snap of snaps) {
       if (!snap.exists() || snap.data()?.status !== 'Pending') continue;
+      const medicines = Array.isArray(snap.data()?.medicines) ? snap.data()!.medicines : [];
+      for (const line of medicines) {
+        const medicineId = String(line?.medicineId || '').trim();
+        if (medicineId) medicineIds.add(medicineId);
+      }
       batch.update(snap.ref, {
         status: 'Picked up',
+        medicines: medicines.map((line: Record<string, unknown>) =>
+          line.purchaseAvailability === 'found'
+            ? line
+            : {
+                ...line,
+                purchaseAvailability: 'pending',
+                purchaseAvailabilityUpdatedAt: new Date().toISOString(),
+              }
+        ),
         timeline: [
           ...(snap.data()?.timeline || []),
           createTimelineEvent('Picked up', updatedBy, 'Marked picked up from the product summary export'),
@@ -576,6 +591,10 @@ export async function markOrdersPickedUp(orderIds: string[], updatedBy: string):
       await batch.commit();
       marked += count;
     }
+  }
+  if (medicineIds.size > 0) {
+    const { syncOpenOrderPurchaseAvailabilitySafe } = await import('./orderPurchaseAvailability');
+    await syncOpenOrderPurchaseAvailabilitySafe(medicineIds);
   }
   return marked;
 }
@@ -590,10 +609,33 @@ export const updateOrderStatus = async (
   const orderDoc = await getDoc(orderRef);
   const currentTimeline = orderDoc.data()?.timeline || [];
   
+  const medicines = Array.isArray(orderDoc.data()?.medicines) ? orderDoc.data()!.medicines : [];
   await updateDoc(orderRef, { 
     status,
+    ...(status === 'Picked up'
+      ? {
+          medicines: medicines.map((line: Record<string, unknown>) =>
+            line.purchaseAvailability === 'found'
+              ? line
+              : {
+                  ...line,
+                  purchaseAvailability: 'pending',
+                  purchaseAvailabilityUpdatedAt: new Date().toISOString(),
+                }
+          ),
+        }
+      : {}),
     timeline: [...currentTimeline, createTimelineEvent(status, updatedBy, note)]
   });
+  if (status === 'Picked up') {
+    const medicineIds = medicines
+      .map((line: Record<string, unknown>) => String(line?.medicineId || '').trim())
+      .filter(Boolean);
+    if (medicineIds.length > 0) {
+      const { syncOpenOrderPurchaseAvailabilitySafe } = await import('./orderPurchaseAvailability');
+      await syncOpenOrderPurchaseAvailabilitySafe(medicineIds);
+    }
+  }
 };
 
 export const cancelOrder = async (
