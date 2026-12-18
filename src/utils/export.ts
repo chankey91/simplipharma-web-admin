@@ -162,7 +162,8 @@ function firstCatalogImage(raw: unknown): string {
 
 /** Shrink a photo so it can sit in one Excel cell. A raw demand photo is too long to store as text. */
 async function excelThumbnail(
-  src: string
+  src: string,
+  maxSide = 800
 ): Promise<{ base64: string; extension: 'jpeg' | 'png' } | null> {
   const raw = src.trim();
   if (!raw) return null;
@@ -194,7 +195,7 @@ async function excelThumbnail(
       if (!url.startsWith('data:')) el.crossOrigin = 'anonymous';
       el.src = url;
     });
-    const max = 96;
+    const max = maxSide;
     const scale = Math.min(max / img.width, max / img.height, 1);
     const width = Math.max(1, Math.round(img.width * scale));
     const height = Math.max(1, Math.round(img.height * scale));
@@ -512,17 +513,35 @@ export const exportPendingOrdersProductSummary = async (
   header.font = { bold: true };
   const imageColumn = 7;
 
+  const imagesSheet = wb.addWorksheet('Images');
+  imagesSheet.columns = [{ width: 42 }, { width: 56 }];
+  const imagesHeader = imagesSheet.addRow(['Product', 'Photo']);
+  imagesHeader.font = { bold: true };
+  imagesSheet.getCell('A1').note = 'Click a photo on Product Summary to open the larger picture here.';
+
   for (let index = 0; index < rows.length; index += 1) {
     const excelRow = ws.addRow(excelData[index + 1]);
     const src = rows[index].demandImageUrl || rows[index].productImageUrl;
-    const thumb = src ? await excelThumbnail(src) : null;
-    if (!thumb) continue;
+    const photo = src ? await excelThumbnail(src, 800) : null;
+    if (!photo) continue;
     excelRow.height = 48;
-    const imageId = wb.addImage({ base64: thumb.base64, extension: thumb.extension });
+    const imageId = wb.addImage({ base64: photo.base64, extension: photo.extension });
     const rowIndex = excelRow.number - 1;
+    const photoRow = imagesSheet.addRow([rows[index].medicineName, '']);
+    photoRow.height = 280;
+    photoRow.getCell(1).alignment = { vertical: 'middle', wrapText: true };
     ws.addImage(imageId, {
       tl: { col: imageColumn, row: rowIndex },
       ext: { width: 60, height: 60 },
+      editAs: 'oneCell',
+      hyperlinks: {
+        hyperlink: `#Images!A${photoRow.number}`,
+        tooltip: 'Open larger image',
+      },
+    });
+    imagesSheet.addImage(imageId, {
+      tl: { col: 1, row: photoRow.number - 1 },
+      ext: { width: 360, height: 360 },
       editAs: 'oneCell',
     });
   }
