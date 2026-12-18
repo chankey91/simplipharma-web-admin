@@ -68,6 +68,7 @@ import { useAppDialog } from '../context/AppDialogProvider';
 import { getAllPurchaseInvoices } from '../services/purchaseInvoices';
 import { backfillLastPurchasePrices } from '../services/lastPurchasePrice';
 import { exportPurchaseDiscountList } from '../utils/purchaseDiscountListExport';
+import { publishTodayPurchaseItemStatus } from '../services/orderPurchaseAvailability';
 
 const PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
 const DEFAULT_ROWS_PER_PAGE = 20;
@@ -125,6 +126,7 @@ export const PurchaseInvoicesPage: React.FC = () => {
   const [dailyOpen, setDailyOpen] = useState(false);
   const [reindexMessage, setReindexMessage] = useState<string | null>(null);
   const [fillingLastPrices, setFillingLastPrices] = useState(false);
+  const [publishingStatus, setPublishingStatus] = useState(false);
   const [minVendorDiscountPct, setMinVendorDiscountPct] = useState('');
   const [extractingDiscountList, setExtractingDiscountList] = useState(false);
 
@@ -356,6 +358,29 @@ export const PurchaseInvoicesPage: React.FC = () => {
     }
   };
 
+  const handlePublishItemStatus = async () => {
+    const ok = await confirm(
+      'Publish today’s item status to retailers? Purchased items stay green. Yellow picked-up items become red.',
+      { confirmLabel: 'Publish status' }
+    );
+    if (!ok) return;
+    setPublishingStatus(true);
+    try {
+      const result = await publishTodayPurchaseItemStatus();
+      await alert(
+        result.updatedLines > 0
+          ? `Published status for ${result.updatedLines} order lines.`
+          : 'Retailer orders already show this status.',
+        { severity: 'success' }
+      );
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Could not publish item status';
+      await alert(message, { severity: 'error' });
+    } finally {
+      setPublishingStatus(false);
+    }
+  };
+
   const handleFillLastPurchasePrices = async () => {
     const ok = await confirm(
       'Set Last Purchase Price on every product from its newest purchase bill? Products that were never purchased stay unchanged.',
@@ -514,6 +539,16 @@ export const PurchaseInvoicesPage: React.FC = () => {
         <Button size="small" variant="outlined" onClick={() => setDailyOpen(true)}>
           Daily purchase
         </Button>
+        {canReindexPurchases && (
+          <Button
+            size="small"
+            variant="outlined"
+            disabled={publishingStatus}
+            onClick={() => void handlePublishItemStatus()}
+          >
+            {publishingStatus ? 'Publishing…' : 'Publish item status'}
+          </Button>
+        )}
         {canEditPurchases && (
           <>
             <Button
