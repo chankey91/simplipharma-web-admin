@@ -143,6 +143,10 @@ export interface OrderMedicine {
   gstRate?: number; // GST rate for the item
   /** HSN copied from medicine master at fulfill — not backfilled on old invoices. */
   hsn?: string;
+  /** Purchase coverage shown to the retailer: found, partial, or not_found. */
+  purchaseAvailability?: 'pending' | 'found' | 'partial' | 'not_found';
+  purchaseFoundQty?: number | null;
+  purchaseAvailabilityUpdatedAt?: string;
   mrp?: number; // MRP for the item
   /** When true, this line was fulfilled from non-returnable stock and must not be returned. */
   nonReturnable?: boolean;
