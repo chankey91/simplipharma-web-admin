@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Box,
   Typography,
@@ -37,6 +37,9 @@ import {
   approveOrderReturnRequest,
   rejectOrderReturnRequest,
   recordOrderReturnPayment,
+  saveOrderReturnAdminReceipt,
+  claimedReturnQty,
+  hasAdminReceipt,
   OrderReturnRequest,
   OrderReturnStatus,
 } from '../services/orderReturns';
@@ -83,6 +86,8 @@ export const OrderReturnsPage: React.FC = () => {
   const [priceScanSummary, setPriceScanSummary] = useState<OrderReturnPriceFixScanSummary | null>(
     null
   );
+  const [receiptQty, setReceiptQty] = useState<string[]>([]);
+  const [savingReceipt, setSavingReceipt] = useState(false);
   const issueCreditNoteMutation = useIssueCreditNoteForReturn();
   const { alert, confirm, prompt } = useAppDialog();
 
@@ -170,8 +175,48 @@ export const OrderReturnsPage: React.FC = () => {
     },
   });
 
+  useEffect(() => {
+    if (!selectedRequest) {
+      setReceiptQty([]);
+      return;
+    }
+    setReceiptQty(
+      (selectedRequest.items || []).map((item) =>
+        item.receivedQuantity != null ? String(item.receivedQuantity) : String(claimedReturnQty(item))
+      )
+    );
+  }, [selectedRequest]);
+
+  const receiptMatchesSaved = (req: OrderReturnRequest) => {
+    if (!hasAdminReceipt(req)) return false;
+    return (req.items || []).every(
+      (item, idx) => Math.floor(Number(receiptQty[idx])) === Math.floor(Number(item.receivedQuantity))
+    );
+  };
+
+  const handleSaveReceipt = async () => {
+    if (!selectedRequest) return;
+    const received = receiptQty.map((value) => Math.floor(Number(value)));
+    setSavingReceipt(true);
+    try {
+      const updated = await saveOrderReturnAdminReceipt(selectedRequest.id, received);
+      setSelectedRequest(updated);
+      queryClient.invalidateQueries({ queryKey: ['orderReturns'] });
+      await alert('Admin receipt saved. You can approve this return now.', { severity: 'success' });
+    } catch (err: unknown) {
+      await alert(err instanceof Error ? err.message : 'Could not save receipt', { severity: 'error' });
+    } finally {
+      setSavingReceipt(false);
+    }
+  };
+
   const handleApprove = async (req: OrderReturnRequest) => {
-    if (!(await confirm('Approve this order return? A credit note will be generated for the retailer.'))) return;
+    if (!hasAdminReceipt(req) || (selectedRequest?.id === req.id && !receiptMatchesSaved(req))) {
+      await alert('Open the return and save the received quantities before approving.', { severity: 'warning' });
+      setSelectedRequest(req);
+      return;
+    }
+    if (!(await confirm('Approve this order return for the quantities admin received? A credit note will be generated for the retailer.'))) return;
     try {
       const result = await approveMutation.mutateAsync(req.id);
       let emailMessage = 'Credit note email could not be sent automatically.';
@@ -405,8 +450,8 @@ export const OrderReturnsPage: React.FC = () => {
       </Box>
 
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-        Returns from delivered orders: the Sales Officer verifies batches vs invoice and forwards here. Approve, then
-        record payment when the refund is settled offline (same as expiry returns).
+        Returns from delivered orders: the Sales Officer verifies batches vs invoice and forwards here. Count the
+        medicines received from the SO, save that receipt, then approve. Record payment when the refund is settled offline.
       </Typography>
 
       <Tabs value={statusFilter} onChange={(_, v) => setStatusFilter(v)} sx={{ mb: 2 }}>
@@ -517,8 +562,8 @@ export const OrderReturnsPage: React.FC = () => {
                         size="small"
                         color="success"
                         onClick={() => handleApprove(req)}
-                        disabled={approveMutation.isPending}
-                        title="Approve"
+                        disabled={approveMutation.isPending || !hasAdminReceipt(req)}
+                        title={hasAdminReceipt(req) ? 'Approve' : 'Save admin receipt first'}
                       >
                         <CheckCircle />
                       </IconButton>
@@ -619,6 +664,18 @@ export const OrderReturnsPage: React.FC = () => {
                     No SO evidence uploaded.
                   </Alert>
                 )}
+                {selectedRequest.status === 'pending_admin' && (
+                  <Alert severity={hasAdminReceipt(selectedRequest) ? 'success' : 'warning'} sx={{ mt: 2 }}>
+                    {hasAdminReceipt(selectedRequest)
+                      ? 'Admin receipt saved. Approve uses the received quantities.'
+                      : 'Count the medicines the sales officer handed over and save the receipt before approving.'}
+                  </Alert>
+                )}
+                {selectedRequest.adminReceivedAt && (
+                  <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
+                    Admin receipt: {formatDate(selectedRequest.adminReceivedAt)}
+                  </Typography>
+                )}
                 <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2 }}>
                   Items
                 </Typography>
@@ -633,7 +690,8 @@ export const OrderReturnsPage: React.FC = () => {
                       <TableRow>
                         <TableCell>Medicine</TableCell>
                         <TableCell>Batch</TableCell>
-                        <TableCell align="right">Qty</TableCell>
+                        <TableCell align="right">Claimed</TableCell>
+                        <TableCell align="right">Received</TableCell>
                         <TableCell align="right">Unit Price</TableCell>
                         <TableCell align="right">Amount</TableCell>
                       </TableRow>
@@ -656,7 +714,27 @@ export const OrderReturnsPage: React.FC = () => {
                               </Typography>
                             )}
                           </TableCell>
-                          <TableCell align="right">{it.quantity}</TableCell>
+                          <TableCell align="right">{claimedReturnQty(it)}</TableCell>
+                          <TableCell align="right">
+                            {selectedRequest.status === 'pending_admin' ? (
+                              <TextField
+                                size="small"
+                                type="number"
+                                value={receiptQty[idx] ?? ''}
+                                onChange={(e) =>
+                                  setReceiptQty((prev) => {
+                                    const next = [...prev];
+                                    next[idx] = e.target.value;
+                                    return next;
+                                  })
+                                }
+                                inputProps={{ min: 0, max: claimedReturnQty(it), step: 1 }}
+                                sx={{ width: 88 }}
+                              />
+                            ) : (
+                              it.receivedQuantity ?? it.quantity
+                            )}
+                          </TableCell>
                           <TableCell align="right">₹{it.unitRefundPrice}</TableCell>
                           <TableCell align="right">{formatAmount(it.refundAmount)}</TableCell>
                         </TableRow>
@@ -724,10 +802,22 @@ export const OrderReturnsPage: React.FC = () => {
               )}
               {selectedRequest.status === 'pending_admin' && (
                 <>
+                  <Button
+                    variant="outlined"
+                    onClick={() => void handleSaveReceipt()}
+                    disabled={savingReceipt}
+                  >
+                    {savingReceipt ? 'Saving receipt…' : 'Save receipt'}
+                  </Button>
                   <Button color="error" variant="outlined" onClick={() => handleReject(selectedRequest)} disabled={rejectMutation.isPending}>
                     Reject
                   </Button>
-                  <Button color="success" variant="contained" onClick={() => handleApprove(selectedRequest)} disabled={approveMutation.isPending}>
+                  <Button
+                    color="success"
+                    variant="contained"
+                    onClick={() => handleApprove(selectedRequest)}
+                    disabled={approveMutation.isPending || !receiptMatchesSaved(selectedRequest)}
+                  >
                     {approveMutation.isPending ? 'Approving...' : 'Approve'}
                   </Button>
                 </>
