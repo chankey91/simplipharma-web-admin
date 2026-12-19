@@ -1,6 +1,7 @@
 import {
   collection,
   getDocs,
+  getDoc,
   doc,
   updateDoc,
   query,
@@ -17,6 +18,14 @@ export interface OrderReturnItem {
   medicineName: string;
   batchNumber: string;
   quantity: number;
+  paidQuantity?: number;
+  freeQuantity?: number;
+  /** Original physical qty claimed by the retailer / SO. */
+  claimedQuantity?: number;
+  claimedPaidQuantity?: number;
+  claimedFreeQuantity?: number;
+  /** Physical qty admin counted when the SO handed the medicines over. */
+  receivedQuantity?: number;
   expiryDate: Date | any;
   unitRefundPrice: number;
   refundAmount: number;
@@ -46,6 +55,8 @@ export interface OrderReturnRequest {
   receivedBySO?: string;
   receivedAt?: Date | any;
   soForwardedAt?: Date | any;
+  adminReceivedAt?: Date | any;
+  adminReceivedBy?: string;
   approvedBy?: string;
   approvedAt?: Date | any;
   rejectedBy?: string;
@@ -76,6 +87,7 @@ const parseDoc = (d: any): OrderReturnRequest => {
     receivedAt: data.receivedAt?.toDate?.() || data.receivedAt,
     soForwardedAt: data.soForwardedAt?.toDate?.() || data.soForwardedAt,
     soEvidenceUploadedAt: data.soEvidenceUploadedAt?.toDate?.() || data.soEvidenceUploadedAt,
+    adminReceivedAt: data.adminReceivedAt?.toDate?.() || data.adminReceivedAt,
     approvedAt: data.approvedAt?.toDate?.() || data.approvedAt,
     rejectedAt: data.rejectedAt?.toDate?.() || data.rejectedAt,
     paymentDate: data.paymentDate?.toDate?.() || data.paymentDate,
@@ -142,6 +154,68 @@ export const getApprovedOrderReturns = async (): Promise<OrderReturnRequest[]> =
 };
 
 export { approveOrderReturnRequest } from './creditNotes';
+
+function toInt(value: unknown): number {
+  const n = Math.floor(Number(value) || 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export function claimedReturnQty(item: OrderReturnItem): number {
+  const claimed = toInt(item.claimedQuantity);
+  return claimed > 0 ? claimed : toInt(item.quantity);
+}
+
+export function hasAdminReceipt(request: Pick<OrderReturnRequest, 'adminReceivedAt' | 'items'>): boolean {
+  if (!request.adminReceivedAt) return false;
+  return (request.items || []).every((item) => item.receivedQuantity != null && Number.isFinite(Number(item.receivedQuantity)));
+}
+
+/** Save the physical count admin received from the sales officer. Required before approve. */
+export const saveOrderReturnAdminReceipt = async (
+  requestId: string,
+  receivedQuantities: number[]
+): Promise<OrderReturnRequest> => {
+  const reqRef = doc(db, 'order_return_requests', requestId);
+  const snap = await getDoc(reqRef);
+  if (!snap.exists()) throw new Error('Return request not found');
+  const data = snap.data() as Record<string, unknown>;
+  if (data.status !== 'pending_admin') {
+    throw new Error('Receipt can be saved only while the return is waiting for admin.');
+  }
+  const items = Array.isArray(data.items) ? (data.items as OrderReturnItem[]) : [];
+  if (receivedQuantities.length !== items.length) {
+    throw new Error('Enter a received quantity for every return line.');
+  }
+
+  const nextItems = items.map((item, index) => {
+    const claimed = claimedReturnQty(item);
+    const received = Math.floor(Number(receivedQuantities[index]));
+    if (!Number.isFinite(received) || received < 0 || received > claimed) {
+      throw new Error(
+        `Received quantity for ${item.medicineName || 'item'} must be between 0 and ${claimed}.`
+      );
+    }
+    return {
+      ...item,
+      claimedQuantity: claimed,
+      claimedPaidQuantity:
+        item.claimedPaidQuantity != null ? toInt(item.claimedPaidQuantity) : item.paidQuantity,
+      claimedFreeQuantity:
+        item.claimedFreeQuantity != null ? toInt(item.claimedFreeQuantity) : item.freeQuantity,
+      receivedQuantity: received,
+    };
+  });
+
+  await updateDoc(reqRef, {
+    items: nextItems,
+    adminReceivedAt: serverTimestamp(),
+    adminReceivedBy: auth.currentUser?.uid || '',
+    updatedAt: serverTimestamp(),
+  });
+
+  const updated = await getDoc(reqRef);
+  return parseDoc(updated);
+};
 
 export const rejectOrderReturnRequest = async (requestId: string, reason?: string): Promise<void> => {
   const reqRef = doc(db, 'order_return_requests', requestId);
