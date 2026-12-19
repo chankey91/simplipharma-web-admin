@@ -33,6 +33,12 @@ type ReturnItemInput = {
   medicineName: string;
   batchNumber: string;
   quantity: number;
+  paidQuantity?: number;
+  freeQuantity?: number;
+  claimedQuantity?: number;
+  claimedPaidQuantity?: number;
+  claimedFreeQuantity?: number;
+  receivedQuantity?: number;
   expiryDate?: unknown;
   unitRefundPrice: number;
   refundAmount: number;
@@ -75,6 +81,7 @@ export type ReturnRequestInput = {
   approvedAt?: unknown;
   approvedBy?: string;
   createdAt?: unknown;
+  adminReceivedAt?: unknown;
 };
 
 function toDate(value: unknown): Date {
@@ -95,6 +102,46 @@ function toTimestamp(value: unknown): Timestamp {
   }
   if (value instanceof Date) return Timestamp.fromDate(value);
   return Timestamp.now();
+}
+
+function toInt(value: unknown): number {
+  const n = Math.floor(Number(value) || 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** Apply admin received qty. Claimed qty stays on the line for audit. */
+function settleReceivedReturnItems(items: ReturnItemInput[]): ReturnItemInput[] {
+  return items.map((item) => {
+    const claimed = toInt(item.claimedQuantity) || toInt(item.quantity);
+    if (item.receivedQuantity == null || !Number.isFinite(Number(item.receivedQuantity))) {
+      throw new Error('Save the admin receipt before approving. Count the medicines the sales officer handed over.');
+    }
+    const received = Math.min(claimed, Math.max(0, Math.floor(Number(item.receivedQuantity) || 0)));
+    const claimedPaid =
+      item.claimedPaidQuantity != null
+        ? toInt(item.claimedPaidQuantity)
+        : item.paidQuantity != null
+          ? toInt(item.paidQuantity)
+          : claimed;
+    const claimedFree =
+      item.claimedFreeQuantity != null
+        ? toInt(item.claimedFreeQuantity)
+        : item.freeQuantity != null
+          ? toInt(item.freeQuantity)
+          : 0;
+    const receivedPaid = Math.min(claimedPaid, received);
+    const receivedFree = Math.min(claimedFree, Math.max(0, received - receivedPaid));
+    return {
+      ...item,
+      claimedQuantity: claimed,
+      claimedPaidQuantity: claimedPaid,
+      claimedFreeQuantity: claimedFree,
+      receivedQuantity: received,
+      quantity: received,
+      paidQuantity: receivedPaid,
+      freeQuantity: receivedFree,
+    };
+  });
 }
 
 function parseReturnRequestDoc(id: string, data: Record<string, unknown>): ReturnRequestInput {
@@ -421,9 +468,17 @@ export const approveOrderReturnRequest = async (
   if (returnRequest.status !== 'pending_admin') {
     throw new Error('Return request is not awaiting admin approval');
   }
+  if (!returnRequest.adminReceivedAt) {
+    throw new Error('Save the admin receipt before approving. Count the medicines the sales officer handed over.');
+  }
+
+  const settledItems = settleReceivedReturnItems(returnRequest.items || []);
+  if (settledItems.every((item) => (Number(item.quantity) || 0) <= 0)) {
+    throw new Error('No medicines were received. Reject this return instead of approving it.');
+  }
 
   const order = returnRequest.orderId ? await getOrderById(returnRequest.orderId) : null;
-  const resolvedItemsRaw = (returnRequest.items || []).map((item) => ({
+  const resolvedItemsRaw = settledItems.map((item) => ({
     ...item,
     batchNumber: resolveItemBatchFromOrder(item, order),
   }));
@@ -493,7 +548,7 @@ export const approveOrderReturnRequest = async (
   const issued = await issueCreditNoteForOrderReturn(
     {
       ...returnRequest,
-      items: resolvedItems,
+      items: resolvedItems.filter((item) => (Number(item.quantity) || 0) > 0),
       totalRefundAmount,
       status: 'approved',
       approvedBy: auth.currentUser?.uid,
@@ -772,7 +827,11 @@ export async function applyOrderReturnPriceRecalculation(
     };
   }
 
-  const resolvedItems = (returnRequest.items || []).map((item) => ({
+  const sourceItems =
+    returnRequest.adminReceivedAt || (returnRequest.items || []).some((item) => item.receivedQuantity != null)
+      ? settleReceivedReturnItems(returnRequest.items || [])
+      : returnRequest.items || [];
+  const resolvedItems = sourceItems.map((item) => ({
     ...item,
     batchNumber: resolveItemBatchFromOrder(item, order),
   }));

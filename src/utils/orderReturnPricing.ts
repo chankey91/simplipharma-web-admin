@@ -91,6 +91,7 @@ export function recalculateOrderReturnItemPricing<
     medicineId: string;
     batchNumber?: string;
     quantity: number;
+    paidQuantity?: number;
     unitRefundPrice: number;
     refundAmount: number;
   },
@@ -139,7 +140,8 @@ export function recalculateOrderReturnItemPricing<
     const unit = unitRefundPriceForOrderMedicine(med, alloc ?? null, order.taxPercentage);
     if (unit <= 0) return item;
 
-    const qty = toNum(item.quantity);
+    const paid = item.paidQuantity;
+    const qty = paid != null && Number.isFinite(Number(paid)) ? toNum(paid) : toNum(item.quantity);
     return {
       ...item,
       unitRefundPrice: unit,
