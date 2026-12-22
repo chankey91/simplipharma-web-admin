@@ -173,6 +173,16 @@ service firebase.storage {
         && request.resource.contentType == 'application/pdf';
     }
 
+    // Orders Summary Excel image links. Demand photos are stored as data URLs,
+    // so export uploads them here and writes the download URL into the sheet.
+    match /order_summary_images/{userId}/{allPaths=**} {
+      allow read: if true;
+      allow write: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.size < 2 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
     // Paths not matched above are denied by default.
   }
 }
