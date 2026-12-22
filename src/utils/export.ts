@@ -1,10 +1,10 @@
 import * as XLSX from 'xlsx';
-import ExcelJS from 'exceljs';
 import { Order, User } from '../types';
 import { isAwaitingFulfillmentStatus } from './orderStatus';
 import { getMedicineById, getMedicinesByIdsWithBatches } from '../services/inventory';
 import { getAllPurchaseInvoices } from '../services/purchaseInvoices';
-import { collection, db, documentId, getDocs, query, where } from '../services/firebase';
+import { auth, collection, db, documentId, getDocs, query, storage, where } from '../services/firebase';
+import { getDownloadURL, ref, uploadString } from 'firebase/storage';
 import { istDateStampCompact } from './dateTime';
 import { appAlert } from './appDialog';
 import type { SoReceivableSummary } from './soReceivables';
@@ -160,59 +160,6 @@ function firstCatalogImage(raw: unknown): string {
   return value.split(',').map((part) => part.trim()).find(Boolean) || '';
 }
 
-/** Shrink a photo so it can sit in one Excel cell. A raw demand photo is too long to store as text. */
-async function excelThumbnail(
-  src: string,
-  maxSide = 800
-): Promise<{ base64: string; extension: 'jpeg' | 'png' } | null> {
-  const raw = src.trim();
-  if (!raw) return null;
-  let url = raw;
-  if (!url.startsWith('data:') && !/^https?:/i.test(url)) {
-    url = `data:image/jpeg;base64,${url}`;
-  }
-  if (/^https?:/i.test(url)) {
-    try {
-      const response = await fetch(url);
-      if (response.ok) {
-        const blob = await response.blob();
-        url = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result || ''));
-          reader.onerror = () => reject(new Error('photo'));
-          reader.readAsDataURL(blob);
-        });
-      }
-    } catch {
-      // The image element can still decode a URL the bucket allows.
-    }
-  }
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('photo'));
-      if (!url.startsWith('data:')) el.crossOrigin = 'anonymous';
-      el.src = url;
-    });
-    const max = maxSide;
-    const scale = Math.min(max / img.width, max / img.height, 1);
-    const width = Math.max(1, Math.round(img.width * scale));
-    const height = Math.max(1, Math.round(img.height * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return embeddedOriginal(url);
-    ctx.drawImage(img, 0, 0, width, height);
-    const encoded = canvas.toDataURL('image/jpeg', 0.72);
-    const comma = encoded.indexOf(',');
-    return comma >= 0 ? { base64: encoded.slice(comma + 1), extension: 'jpeg' } : null;
-  } catch {
-    return embeddedOriginal(url);
-  }
-}
-
 function namesClose(a: string, b: string): boolean {
   const norm = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   const left = norm(a);
@@ -296,12 +243,51 @@ function demandPhotoForRow(
   return '';
 }
 
-function embeddedOriginal(url: string): { base64: string; extension: 'jpeg' | 'png' } | null {
-  const match = url.trim().match(/^data:image\/(png|jpe?g)(?:;[^,]*)?;base64,([\s\S]+)$/i);
-  if (!match) return null;
-  const base64 = match[2].replace(/\s+/g, '');
-  if (base64.length < 20) return null;
-  return { base64, extension: match[1].toLowerCase() === 'png' ? 'png' : 'jpeg' };
+function httpImageUrl(raw: string): string {
+  const value = raw.trim();
+  return /^https?:\/\//i.test(value) ? value : '';
+}
+
+function summaryImageKey(row: {
+  medicineId: string;
+  medicineName: string;
+  demandIds: Set<string>;
+}): string {
+  const demandId = [...row.demandIds][0];
+  if (demandId) return `demand-${demandId}`;
+  if (row.medicineId) return `med-${row.medicineId}`;
+  const slug = row.medicineName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return `name-${slug.slice(0, 60) || 'product'}`;
+}
+
+/** Demand photos are stored as data URLs, which Excel cannot hold. Upload them and return a clickable link. */
+async function clickableSummaryImageUrl(src: string, key: string): Promise<string> {
+  const raw = src.trim();
+  if (!raw) return '';
+  const direct = httpImageUrl(raw);
+  if (direct) return direct;
+
+  const dataUrl = raw.startsWith('data:') ? raw : `data:image/jpeg;base64,${raw}`;
+  const match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/i);
+  if (!match) return '';
+  const uid = auth.currentUser?.uid;
+  if (!uid) return '';
+
+  const contentType = match[1].toLowerCase() === 'image/png' ? 'image/png' : 'image/jpeg';
+  const ext = contentType === 'image/png' ? 'png' : 'jpg';
+  const fileRef = ref(storage, `order_summary_images/${uid}/${key}.${ext}`);
+  try {
+    return await getDownloadURL(fileRef);
+  } catch {
+    // First export for this photo uploads it, then later exports reuse the same link.
+  }
+  try {
+    await uploadString(fileRef, match[2].replace(/\s+/g, ''), 'base64', { contentType });
+    return await getDownloadURL(fileRef);
+  } catch (error) {
+    console.warn('Product summary: could not create image link', error);
+    return '';
+  }
 }
 
 function excelCell(value: string | number): string | number {
@@ -490,73 +476,49 @@ export const exportPendingOrdersProductSummary = async (
     ].map(excelCell));
   });
 
-  const wb = new ExcelJS.Workbook();
-  const ws = wb.addWorksheet('Product Summary');
-  ws.columns = [
-    { width: 6 },
-    { width: 16 },
-    { width: 40 },
-    { width: 18 },
-    { width: 16, alignment: { horizontal: 'center', vertical: 'middle' } },
-    { width: 12, alignment: { horizontal: 'center', vertical: 'middle' } },
-    { width: 16 },
-    { width: 14 },
-    { width: 36 },
-    { width: 30 },
-    { width: 28 },
-    { width: 28 },
-    { width: 28 },
-    { width: 28 },
-    { width: 28 },
+  const imageUrls = await Promise.all(
+    rows.map(async (row) => {
+      const demandUrl = row.demandImageUrl
+        ? await clickableSummaryImageUrl(row.demandImageUrl, summaryImageKey(row))
+        : '';
+      if (demandUrl) return demandUrl;
+      return row.productImageUrl
+        ? clickableSummaryImageUrl(row.productImageUrl, summaryImageKey(row))
+        : '';
+    })
+  );
+  imageUrls.forEach((url, index) => {
+    excelData[index + 1][7] = url;
+  });
+
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.aoa_to_sheet(excelData);
+  ws['!cols'] = [
+    { wch: 6 },
+    { wch: 16 },
+    { wch: 40 },
+    { wch: 18 },
+    { wch: 16 },
+    { wch: 12 },
+    { wch: 16 },
+    { wch: 55 },
+    { wch: 36 },
+    { wch: 30 },
+    { wch: 28 },
+    { wch: 28 },
+    { wch: 28 },
+    { wch: 28 },
+    { wch: 28 },
   ];
-  const header = ws.addRow(excelData[0]);
-  header.font = { bold: true };
-  const imageColumn = 7;
-
-  const imagesSheet = wb.addWorksheet('Images');
-  imagesSheet.columns = [{ width: 42 }, { width: 56 }];
-  const imagesHeader = imagesSheet.addRow(['Product', 'Photo']);
-  imagesHeader.font = { bold: true };
-  imagesSheet.getCell('A1').note = 'Click a photo on Product Summary to open the larger picture here.';
-
-  for (let index = 0; index < rows.length; index += 1) {
-    const excelRow = ws.addRow(excelData[index + 1]);
-    const src = rows[index].demandImageUrl || rows[index].productImageUrl;
-    const photo = src ? await excelThumbnail(src, 800) : null;
-    if (!photo) continue;
-    excelRow.height = 48;
-    const imageId = wb.addImage({ base64: photo.base64, extension: photo.extension });
-    const rowIndex = excelRow.number - 1;
-    const photoRow = imagesSheet.addRow([rows[index].medicineName, '']);
-    photoRow.height = 280;
-    photoRow.getCell(1).alignment = { vertical: 'middle', wrapText: true };
-    ws.addImage(imageId, {
-      tl: { col: imageColumn, row: rowIndex },
-      ext: { width: 60, height: 60 },
-      editAs: 'oneCell',
-      hyperlinks: {
-        hyperlink: `#Images!A${photoRow.number}`,
-        tooltip: 'Open larger image',
-      },
-    });
-    imagesSheet.addImage(imageId, {
-      tl: { col: 1, row: photoRow.number - 1 },
-      ext: { width: 360, height: 360 },
-      editAs: 'oneCell',
-    });
-  }
+  imageUrls.forEach((url, index) => {
+    if (!url) return;
+    const addr = XLSX.utils.encode_cell({ r: index + 1, c: 7 });
+    ws[addr] = { t: 's', v: url, l: { Target: url, Tooltip: 'Open image' } };
+  });
+  XLSX.utils.book_append_sheet(wb, ws, 'Product Summary');
 
   const dateStr = istDateStampCompact();
-  const buffer = await wb.xlsx.writeBuffer();
-  const blob = new Blob([buffer], {
-    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `${filename}-${dateStr}.xlsx`;
-  link.click();
-  URL.revokeObjectURL(url);
+  XLSX.writeFile(wb, `${filename}-${dateStr}.xlsx`);
 };
 
 /**
