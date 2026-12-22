@@ -65,10 +65,11 @@ import { applyDirection, compareAsc, toTimeMs } from '../utils/tableSort';
 import type { PaymentStatus } from '../types';
 import { useAuth } from '../context/AuthContext';
 import { useAppDialog } from '../context/AppDialogProvider';
-import { getAllPurchaseInvoices } from '../services/purchaseInvoices';
+import { getAllPurchaseInvoices, getPurchaseInvoicesInRange } from '../services/purchaseInvoices';
 import { backfillLastPurchasePrices } from '../services/lastPurchasePrice';
 import { exportPurchaseDiscountList } from '../utils/purchaseDiscountListExport';
 import { publishTodayPurchaseItemStatus } from '../services/orderPurchaseAvailability';
+import * as XLSX from 'xlsx';
 
 const PAGE_SIZE_OPTIONS = [20, 50, 100] as const;
 const DEFAULT_ROWS_PER_PAGE = 20;
@@ -129,6 +130,7 @@ export const PurchaseInvoicesPage: React.FC = () => {
   const [publishingStatus, setPublishingStatus] = useState(false);
   const [minVendorDiscountPct, setMinVendorDiscountPct] = useState('');
   const [extractingDiscountList, setExtractingDiscountList] = useState(false);
+  const [exportingInvoices, setExportingInvoices] = useState(false);
 
   const { sortKey, sortDirection, requestSort } = useTableSort('invoiceDate', 'desc');
 
@@ -430,6 +432,126 @@ export const PurchaseInvoicesPage: React.FC = () => {
     }
   };
 
+  const handleExportInvoices = async () => {
+    if (draftDateRangeInvalid || dateRangeInvalid) {
+      await alert('Fix the date range before exporting.', { severity: 'warning' });
+      return;
+    }
+    const exportFrom = dateDraftDirty ? draftFromDateFilter : fromDateFilter;
+    const exportTo = dateDraftDirty ? draftToDateFilter : toDateFilter;
+    const exportHasDate = Boolean(exportFrom || exportTo);
+    setExportingInvoices(true);
+    try {
+      let source;
+      if (exportHasDate) {
+        const fromMs = exportFrom && isIstDateString(exportFrom) ? istDayStartMs(exportFrom) : 0;
+        const toMs = exportTo && isIstDateString(exportTo) ? istDayEndExclusiveMs(exportTo) : undefined;
+        const appliedRangeReady =
+          !dateDraftDirty &&
+          hasDateFilter &&
+          invoiceRange.data &&
+          fromMs === (fromFilterMs ?? 0) &&
+          (toMs ?? null) === toFilterMs;
+        source = appliedRangeReady
+          ? invoiceRange.data
+          : await getPurchaseInvoicesInRange(fromMs, toMs);
+      } else if (hasVendorFilter) {
+        source = vendorInvoices.data ?? (await getAllPurchaseInvoices());
+      } else if (invoices) {
+        source = invoices;
+      } else {
+        source = await getAllPurchaseInvoices();
+      }
+      const term = debouncedTerm.toLowerCase();
+      const filtered = source.filter((invoice) => {
+        if (hasVendorFilter && invoice.vendorId !== vendorId) return false;
+        if (!isDateInIstRange(invoice.invoiceDate, exportFrom || undefined, exportTo || undefined)) {
+          return false;
+        }
+        const matchesSearch =
+          !term ||
+          invoice.invoiceNumber.toLowerCase().includes(term) ||
+          invoice.vendorName.toLowerCase().includes(term) ||
+          (invoice.vendorInvoiceNumber || '').toLowerCase().includes(term) ||
+          invoice.items.some((item) => item.medicineName.toLowerCase().includes(term));
+        const matchesStatus = statusFilter === 'All' || invoice.paymentStatus === statusFilter;
+        const matchesFirm = matchesSellingFirmFilter(invoice.sellingFirmId, firmFilter);
+        return matchesSearch && matchesStatus && matchesFirm;
+      });
+      const sorted = [...filtered];
+      sorted.sort((a, b) => {
+        let cmp = 0;
+        switch (sortKey) {
+          case 'invoiceNumber':
+            cmp = compareAsc(a.invoiceNumber, b.invoiceNumber);
+            break;
+          case 'vendorName':
+            cmp = compareAsc(a.vendorName, b.vendorName);
+            break;
+          case 'items':
+            cmp = compareAsc(a.items.length, b.items.length);
+            break;
+          case 'totalAmount':
+            cmp = compareAsc(a.totalAmount, b.totalAmount);
+            break;
+          case 'paymentStatus':
+            cmp = compareAsc(a.paymentStatus, b.paymentStatus);
+            break;
+          case 'invoiceDate':
+          default:
+            cmp = compareAsc(toTimeMs(a.invoiceDate), toTimeMs(b.invoiceDate));
+        }
+        if (cmp !== 0) return applyDirection(cmp, sortDirection);
+        return applyDirection(compareAsc(a.invoiceNumber, b.invoiceNumber), sortDirection);
+      });
+      if (sorted.length === 0) {
+        await alert('No purchase invoices match the current date range and filters.', {
+          severity: 'warning',
+        });
+        return;
+      }
+      const sheetRows: Array<{
+        'Invoice Number': string;
+        Date: string;
+        Vendor: string;
+        Items: number | string;
+        Amount: number | string;
+        'Payment Status': string;
+      }> = sorted.map((invoice) => {
+        const date = invoice.invoiceDate instanceof Date ? invoice.invoiceDate : new Date(invoice.invoiceDate);
+        return {
+          'Invoice Number': invoice.invoiceNumber,
+          Date: format(date, 'MMM dd, yyyy'),
+          Vendor: invoice.vendorName,
+          Items: `${invoice.items.length} items`,
+          Amount: invoice.totalAmount,
+          'Payment Status': invoice.paymentStatus || '',
+        };
+      });
+      const totalAmount = sorted.reduce((sum, invoice) => sum + (Number(invoice.totalAmount) || 0), 0);
+      sheetRows.push({
+        'Invoice Number': 'Total',
+        Date: '',
+        Vendor: '',
+        Items: sorted.reduce((sum, invoice) => sum + invoice.items.length, 0),
+        Amount: totalAmount,
+        'Payment Status': '',
+      });
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.json_to_sheet(sheetRows);
+      XLSX.utils.book_append_sheet(wb, ws, 'Purchase invoices');
+      const fromStamp = exportFrom || 'start';
+      const toStamp = exportTo || 'end';
+      XLSX.writeFile(wb, `purchase-invoices-${fromStamp}-to-${toStamp}.xlsx`);
+    } catch (err: unknown) {
+      await alert(err instanceof Error ? err.message : 'Could not export purchase invoices', {
+        severity: 'error',
+      });
+    } finally {
+      setExportingInvoices(false);
+    }
+  };
+
   const handleExtractDiscountList = async () => {
     const minPct = parseFloat(minVendorDiscountPct);
     if (!Number.isFinite(minPct) || minPct < 0) {
@@ -711,6 +833,15 @@ export const PurchaseInvoicesPage: React.FC = () => {
           onClick={() => void handleExtractDiscountList()}
         >
           {extractingDiscountList ? 'Extracting…' : 'Extract discount list'}
+        </Button>
+        <Button
+          size="small"
+          variant="contained"
+          startIcon={<Download fontSize="small" />}
+          disabled={exportingInvoices || dateRangeInvalid || draftDateRangeInvalid}
+          onClick={() => void handleExportInvoices()}
+        >
+          {exportingInvoices ? 'Exporting…' : 'Export'}
         </Button>
       </Box>
 
