@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Box,
   Typography,
@@ -34,9 +34,12 @@ import {
   approveExpiryReturnRequest,
   rejectExpiryReturnRequest,
   recordExpiryReturnPayment,
+  listNonReturnableExpiryReturnItems,
+  priceExpiryReturnItems,
   ExpiryReturnRequest,
   ExpiryReturnStatus,
 } from '../services/expiryReturns';
+import { EXPIRY_RETURN_DISCOUNT_PERCENT } from '../utils/expiryReturnDiscount';
 import { Loading } from '../components/Loading';
 import { format } from 'date-fns';
 import { getTodayDateStringIST } from '../utils/dateTime';
@@ -63,7 +66,40 @@ export const ExpiryReturnsPage: React.FC = () => {
   const [paymentRef, setPaymentRef] = useState('');
   const [paymentDate, setPaymentDate] = useState(getTodayDateStringIST());
   const [paymentMethod, setPaymentMethod] = useState('Bank Transfer');
+  const [blockedItems, setBlockedItems] = useState<string[]>([]);
   const { alert, confirm, prompt } = useAppDialog();
+
+  useEffect(() => {
+    if (!selectedRequest) {
+      setBlockedItems([]);
+      return;
+    }
+    let cancelled = false;
+    void listNonReturnableExpiryReturnItems(selectedRequest.items || [])
+      .then((names) => {
+        if (!cancelled) setBlockedItems(names);
+      })
+      .catch(() => {
+        if (!cancelled) setBlockedItems([]);
+      });
+    const alreadyPriced = (selectedRequest.items || []).every(
+      (item) => item.expiryDiscountPercent === EXPIRY_RETURN_DISCOUNT_PERCENT && item.billedUnitPrice != null
+    );
+    if (selectedRequest.status === 'pending' && !alreadyPriced) {
+      void priceExpiryReturnItems(selectedRequest.items || [])
+        .then((items) => {
+          if (cancelled) return;
+          const totalRefundAmount = items.reduce((sum, item) => sum + (Number(item.refundAmount) || 0), 0);
+          setSelectedRequest((prev) =>
+            prev && prev.id === selectedRequest.id ? { ...prev, items, totalRefundAmount } : prev
+          );
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedRequest?.id, selectedRequest?.status]);
 
   const { data: requests, isLoading, error, refetch } = useQuery({
     queryKey: ['expiryReturns', statusFilter],
@@ -147,6 +183,13 @@ export const ExpiryReturnsPage: React.FC = () => {
   });
 
   const handleApprove = async (req: ExpiryReturnRequest) => {
+    const blocked = await listNonReturnableExpiryReturnItems(req.items || []);
+    if (blocked.length > 0) {
+      await alert(`Non-returnable item(s) cannot be expiry returned: ${blocked.join(', ')}.`, {
+        severity: 'error',
+      });
+      return;
+    }
     if (!(await confirm('Approve this expiry return request? The retailer can then receive payment.'))) return;
     try {
       await approveMutation.mutateAsync(req.id);
@@ -295,7 +338,7 @@ export const ExpiryReturnsPage: React.FC = () => {
                       <IconButton
                         size="small"
                         color="success"
-                        onClick={() => handleApprove(req)}
+                        onClick={() => void handleApprove(req)}
                         disabled={approveMutation.isPending}
                         title="Approve"
                       >
@@ -346,6 +389,9 @@ export const ExpiryReturnsPage: React.FC = () => {
                   Total Amount
                 </Typography>
                 <Typography variant="h6">{formatAmount(selectedRequest.totalRefundAmount)}</Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Expiry returns are accepted at {EXPIRY_RETURN_DISCOUNT_PERCENT}% discount on the billed rate.
+                </Typography>
                 {selectedRequest.soNotes && (
                   <>
                     <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2 }}>
@@ -357,6 +403,11 @@ export const ExpiryReturnsPage: React.FC = () => {
                 <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2 }}>
                   Items
                 </Typography>
+                {blockedItems.length > 0 && (
+                  <Alert severity="error" sx={{ mt: 1 }}>
+                    Non-returnable item(s) cannot be expiry returned: {blockedItems.join(', ')}.
+                  </Alert>
+                )}
                 <TableContainer component={Paper} variant="outlined" sx={{ mt: 1 }}>
                   <Table size="small">
                     <TableHead>
@@ -371,7 +422,18 @@ export const ExpiryReturnsPage: React.FC = () => {
                     <TableBody>
                       {selectedRequest.items?.map((it, idx) => (
                         <TableRow key={idx}>
-                          <TableCell>{it.medicineName}</TableCell>
+                          <TableCell>
+                            {it.medicineName}
+                            {blockedItems.includes(
+                              `${it.medicineName || it.medicineId || 'Unknown item'}${
+                                String(it.batchNumber || '').trim()
+                                  ? ` (batch ${String(it.batchNumber).trim()})`
+                                  : ''
+                              }`
+                            ) ? (
+                              <Chip size="small" label="Non-returnable" color="warning" sx={{ ml: 1 }} />
+                            ) : null}
+                          </TableCell>
                           <TableCell>{it.batchNumber}</TableCell>
                           <TableCell align="right">{it.quantity}</TableCell>
                           <TableCell align="right">₹{it.unitRefundPrice}</TableCell>
@@ -409,8 +471,8 @@ export const ExpiryReturnsPage: React.FC = () => {
                   <Button
                     color="success"
                     variant="contained"
-                    onClick={() => handleApprove(selectedRequest)}
-                    disabled={approveMutation.isPending}
+                    onClick={() => void handleApprove(selectedRequest)}
+                    disabled={approveMutation.isPending || blockedItems.length > 0}
                   >
                     {approveMutation.isPending ? 'Approving...' : 'Approve'}
                   </Button>
