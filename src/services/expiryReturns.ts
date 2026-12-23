@@ -21,6 +21,7 @@ export interface ExpiryReturnItem {
   medicineId: string;
   medicineName: string;
   batchNumber: string;
+  mrp?: number;
   quantity: number;
   expiryDate: Date | any;
   unitRefundPrice: number;

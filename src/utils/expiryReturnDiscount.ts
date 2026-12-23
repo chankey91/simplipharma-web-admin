@@ -1,4 +1,4 @@
-import type { Order, OrderMedicine } from '../types';
+import type { Medicine, Order, OrderMedicine } from '../types';
 
 type ExpiryReturnPricedItem = {
   medicineId: string;
@@ -28,6 +28,84 @@ function round2(n: number): number {
 export function expiryReturnDiscountedUnitPrice(billedUnitPrice: number): number {
   const billed = Math.max(0, Number(billedUnitPrice) || 0);
   return round2(billed * (1 - EXPIRY_RETURN_DISCOUNT_PERCENT / 100));
+}
+
+export function expiryReturnDiscountAmount(billedUnitPrice: number): number {
+  const billed = Math.max(0, Number(billedUnitPrice) || 0);
+  return round2(billed - expiryReturnDiscountedUnitPrice(billed));
+}
+
+export type ExpiryReturnLinePricing = {
+  mrp: number;
+  purchasePrice: number;
+  discountPercentage: number;
+  gstRate: number;
+  billedUnitPrice: number;
+};
+
+function findExpiryOrderLine(
+  order: Order | undefined,
+  item: { medicineId?: string; batchNumber?: string }
+): { line: OrderMedicine; batchNumber: string } | null {
+  if (!order) return null;
+  const medicineId = String(item.medicineId || '').trim();
+  const batchNumber = String(item.batchNumber || '').trim();
+  const line = (order.medicines || []).find((med) => {
+    if (String(med.medicineId || '').trim() !== medicineId) return false;
+    if (!batchNumber || batchNumber === '—') return true;
+    if (String(med.batchNumber || '').trim() === batchNumber) return true;
+    return (med.batchAllocations || []).some(
+      (allocation) => String(allocation.batchNumber || '').trim() === batchNumber
+    );
+  });
+  return line ? { line, batchNumber } : null;
+}
+
+function catalogBatchMrp(catalogMed: Medicine | undefined, batchNumber: string): number {
+  if (!catalogMed) return 0;
+  const match = (catalogMed.stockBatches || []).find(
+    (batch) => String(batch.batchNumber || '').trim() === batchNumber
+  );
+  return toPrice(match?.mrp) || toPrice(catalogMed.mrp);
+}
+
+export function expiryReturnLinePricing(
+  order: Order | undefined,
+  item: { medicineId?: string; batchNumber?: string; mrp?: number; billedUnitPrice?: number },
+  catalogMed?: Medicine
+): ExpiryReturnLinePricing {
+  const found = findExpiryOrderLine(order, item);
+  const line = found?.line;
+  const batchNumber = found?.batchNumber || String(item.batchNumber || '').trim();
+  const allocation = (line?.batchAllocations || []).find(
+    (row) => String(row.batchNumber || '').trim() === batchNumber
+  );
+  const allocPurchase = toPrice(allocation?.purchasePrice);
+  const purchasePrice = allocPurchase > 0 ? allocPurchase : toPrice(line?.price);
+  const discountPercentage =
+    allocation?.discountPercentage !== undefined && allocation?.discountPercentage !== null
+      ? toPrice(allocation.discountPercentage)
+      : toPrice(line?.discountPercentage);
+  let gstRate = toPrice(allocation?.gstRate);
+  if (gstRate <= 0) gstRate = toPrice(line?.gstRate);
+  if (gstRate <= 0) gstRate = toPrice(order?.taxPercentage);
+  if (gstRate <= 0 && line) gstRate = 5;
+  const billedUnitPrice =
+    billedExpiryUnitPrice(order, {
+      medicineId: String(item.medicineId || ''),
+      batchNumber,
+    }) || toPrice(item.billedUnitPrice);
+  return {
+    mrp:
+      toPrice(item.mrp) ||
+      toPrice(allocation?.mrp) ||
+      toPrice(line?.mrp) ||
+      catalogBatchMrp(catalogMed, batchNumber),
+    purchasePrice,
+    discountPercentage,
+    gstRate,
+    billedUnitPrice,
+  };
 }
 
 function billedUnitPriceFromLine(
