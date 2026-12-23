@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Box,
   Typography,
@@ -20,6 +20,7 @@ import {
   Tab,
   TextField,
   Alert,
+  Grid,
 } from '@mui/material';
 import {
   CheckCircle,
@@ -34,9 +35,18 @@ import {
   approveExpiryReturnRequest,
   rejectExpiryReturnRequest,
   recordExpiryReturnPayment,
+  listNonReturnableExpiryReturnItems,
+  priceExpiryReturnItems,
   ExpiryReturnRequest,
   ExpiryReturnStatus,
 } from '../services/expiryReturns';
+import {
+  EXPIRY_RETURN_DISCOUNT_PERCENT,
+  expiryReturnDiscountAmount,
+  expiryReturnLinePricing,
+} from '../utils/expiryReturnDiscount';
+import { getMedicinesByIdsWithBatches } from '../services/inventory';
+import type { Medicine, Order } from '../types';
 import { Loading } from '../components/Loading';
 import { format } from 'date-fns';
 import { getTodayDateStringIST } from '../utils/dateTime';
@@ -44,6 +54,10 @@ import { useTableSort } from '../hooks/useTableSort';
 import { SortableTableHeadCell } from '../components/SortableTableHeadCell';
 import { applyDirection, compareAsc, toTimeMs } from '../utils/tableSort';
 import { useAppDialog } from '../context/AppDialogProvider';
+import { useNavigate } from 'react-router-dom';
+import { getUserProfile } from '../services/firebase';
+import { getOrderById } from '../services/orders';
+import { formatOrderInvoiceLabel } from '../utils/orderDisplay';
 
 const STATUS_OPTIONS: { value: ExpiryReturnStatus | 'all'; label: string }[] = [
   { value: 'all', label: 'All' },
@@ -56,6 +70,7 @@ const STATUS_OPTIONS: { value: ExpiryReturnStatus | 'all'; label: string }[] = [
 const PAYMENT_METHODS = ['Cash', 'Bank Transfer', 'Cheque', 'NEFT', 'UPI', 'Other'];
 
 export const ExpiryReturnsPage: React.FC = () => {
+  const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [statusFilter, setStatusFilter] = useState<ExpiryReturnStatus | 'all'>('pending');
   const [selectedRequest, setSelectedRequest] = useState<ExpiryReturnRequest | null>(null);
@@ -63,7 +78,107 @@ export const ExpiryReturnsPage: React.FC = () => {
   const [paymentRef, setPaymentRef] = useState('');
   const [paymentDate, setPaymentDate] = useState(getTodayDateStringIST());
   const [paymentMethod, setPaymentMethod] = useState('Bank Transfer');
+  const [blockedItems, setBlockedItems] = useState<string[]>([]);
+  const [salesOfficerName, setSalesOfficerName] = useState('');
+  const [orderLabels, setOrderLabels] = useState<Record<string, string>>({});
+  const [ordersById, setOrdersById] = useState<Record<string, Order>>({});
+  const [medicinesById, setMedicinesById] = useState<Record<string, Medicine>>({});
   const { alert, confirm, prompt } = useAppDialog();
+
+  useEffect(() => {
+    if (!selectedRequest) {
+      setBlockedItems([]);
+      setSalesOfficerName('');
+      setOrderLabels({});
+      setOrdersById({});
+      setMedicinesById({});
+      return;
+    }
+    let cancelled = false;
+    void listNonReturnableExpiryReturnItems(selectedRequest.items || [])
+      .then((names) => {
+        if (!cancelled) setBlockedItems(names);
+      })
+      .catch(() => {
+        if (!cancelled) setBlockedItems([]);
+      });
+    const alreadyPriced = (selectedRequest.items || []).every(
+      (item) => item.expiryDiscountPercent === EXPIRY_RETURN_DISCOUNT_PERCENT && item.billedUnitPrice != null
+    );
+    if (selectedRequest.status === 'pending' && !alreadyPriced) {
+      void priceExpiryReturnItems(selectedRequest.items || [])
+        .then((items) => {
+          if (cancelled) return;
+          const totalRefundAmount = items.reduce((sum, item) => sum + (Number(item.refundAmount) || 0), 0);
+          setSelectedRequest((prev) =>
+            prev && prev.id === selectedRequest.id ? { ...prev, items, totalRefundAmount } : prev
+          );
+        })
+        .catch(() => undefined);
+    }
+    const salesOfficerId = String(selectedRequest.salesOfficerId || '').trim();
+    if (salesOfficerId) {
+      void getUserProfile(salesOfficerId)
+        .then((profile) => {
+          if (cancelled) return;
+          setSalesOfficerName(
+            String(profile?.displayName || profile?.name || profile?.email || salesOfficerId)
+          );
+        })
+        .catch(() => {
+          if (!cancelled) setSalesOfficerName(salesOfficerId);
+        });
+    } else {
+      setSalesOfficerName('');
+    }
+    const orderIds = [
+      ...new Set(
+        (selectedRequest.items || []).map((item) => String(item.orderId || '').trim()).filter(Boolean)
+      ),
+    ];
+    const medicineIds = [
+      ...new Set(
+        (selectedRequest.items || []).map((item) => String(item.medicineId || '').trim()).filter(Boolean)
+      ),
+    ];
+    if (orderIds.length > 0 || medicineIds.length > 0) {
+      void Promise.all([
+        orderIds.length > 0 ? Promise.all(orderIds.map((orderId) => getOrderById(orderId))) : Promise.resolve([]),
+        medicineIds.length > 0 ? getMedicinesByIdsWithBatches(medicineIds) : Promise.resolve([]),
+      ])
+        .then(([orders, medicines]) => {
+          if (cancelled) return;
+          const labels: Record<string, string> = {};
+          const nextOrders: Record<string, Order> = {};
+          orders.forEach((order, index) => {
+            const orderId = orderIds[index];
+            labels[orderId] = order ? formatOrderInvoiceLabel(order) : orderId;
+            if (order) nextOrders[orderId] = order;
+          });
+          const nextMedicines: Record<string, Medicine> = {};
+          medicines.forEach((medicine) => {
+            nextMedicines[medicine.id] = medicine;
+          });
+          setOrderLabels(labels);
+          setOrdersById(nextOrders);
+          setMedicinesById(nextMedicines);
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setOrderLabels({});
+            setOrdersById({});
+            setMedicinesById({});
+          }
+        });
+    } else {
+      setOrderLabels({});
+      setOrdersById({});
+      setMedicinesById({});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedRequest?.id, selectedRequest?.status]);
 
   const { data: requests, isLoading, error, refetch } = useQuery({
     queryKey: ['expiryReturns', statusFilter],
@@ -147,6 +262,13 @@ export const ExpiryReturnsPage: React.FC = () => {
   });
 
   const handleApprove = async (req: ExpiryReturnRequest) => {
+    const blocked = await listNonReturnableExpiryReturnItems(req.items || []);
+    if (blocked.length > 0) {
+      await alert(`Non-returnable item(s) cannot be expiry returned: ${blocked.join(', ')}.`, {
+        severity: 'error',
+      });
+      return;
+    }
     if (!(await confirm('Approve this expiry return request? The retailer can then receive payment.'))) return;
     try {
       await approveMutation.mutateAsync(req.id);
@@ -204,6 +326,19 @@ export const ExpiryReturnsPage: React.FC = () => {
   };
 
   const formatAmount = (n: number) => `₹${n?.toLocaleString('en-IN') || '0'}`;
+
+  const formatPercent = (n: number) => `${Number((Number(n) || 0).toFixed(2))}%`;
+
+  const formatExpiry = (d: any) => {
+    if (!d) return '—';
+    try {
+      const date = d instanceof Date ? d : d?.toDate?.() || new Date(d);
+      if (Number.isNaN(date.getTime())) return '—';
+      return format(date, 'MM/yy');
+    } catch {
+      return '—';
+    }
+  };
 
   const getStatusColor = (s: string) => {
     switch (s) {
@@ -295,7 +430,7 @@ export const ExpiryReturnsPage: React.FC = () => {
                       <IconButton
                         size="small"
                         color="success"
-                        onClick={() => handleApprove(req)}
+                        onClick={() => void handleApprove(req)}
                         disabled={approveMutation.isPending}
                         title="Approve"
                       >
@@ -330,22 +465,91 @@ export const ExpiryReturnsPage: React.FC = () => {
       </TableContainer>
 
       {/* Detail Dialog */}
-      <Dialog open={!!selectedRequest && !paymentDialogOpen} onClose={() => setSelectedRequest(null)} maxWidth="md" fullWidth>
+      <Dialog open={!!selectedRequest && !paymentDialogOpen} onClose={() => setSelectedRequest(null)} maxWidth="lg" fullWidth>
         {selectedRequest && !paymentDialogOpen && (
           <>
             <DialogTitle>Expiry Return Details</DialogTitle>
             <DialogContent>
               <Box sx={{ mt: 1 }}>
-                <Typography variant="subtitle2" color="text.secondary">
-                  Retailer
+                <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap', mb: 2 }}>
+                  <Chip
+                    size="small"
+                    label={selectedRequest.status}
+                    color={getStatusColor(selectedRequest.status) as any}
+                  />
+                  <Typography variant="body2" color="text.secondary">
+                    Request {selectedRequest.id}
+                  </Typography>
+                </Box>
+                <Grid container spacing={2}>
+                  <Grid item xs={12} sm={6}>
+                    <Typography variant="subtitle2" color="text.secondary">
+                      Retailer
+                    </Typography>
+                    <Typography>
+                      {selectedRequest.retailerName || selectedRequest.retailerEmail || '—'}
+                    </Typography>
+                    {selectedRequest.retailerEmail && (
+                      <Typography variant="body2" color="text.secondary">
+                        {selectedRequest.retailerEmail}
+                      </Typography>
+                    )}
+                  </Grid>
+                  <Grid item xs={12} sm={6}>
+                    <Typography variant="subtitle2" color="text.secondary">
+                      Sales officer
+                    </Typography>
+                    <Typography>{salesOfficerName || selectedRequest.salesOfficerId || '—'}</Typography>
+                  </Grid>
+                  <Grid item xs={12} sm={6}>
+                    <Typography variant="subtitle2" color="text.secondary">
+                      Submitted
+                    </Typography>
+                    <Typography>{formatDate(selectedRequest.createdAt)}</Typography>
+                  </Grid>
+                  <Grid item xs={12} sm={6}>
+                    <Typography variant="subtitle2" color="text.secondary">
+                      Total Amount
+                    </Typography>
+                    <Typography variant="h6">{formatAmount(selectedRequest.totalRefundAmount)}</Typography>
+                  </Grid>
+                  {selectedRequest.approvedAt && (
+                    <Grid item xs={12} sm={6}>
+                      <Typography variant="subtitle2" color="text.secondary">
+                        Approved
+                      </Typography>
+                      <Typography>{formatDate(selectedRequest.approvedAt)}</Typography>
+                    </Grid>
+                  )}
+                  {selectedRequest.rejectedAt && (
+                    <Grid item xs={12} sm={6}>
+                      <Typography variant="subtitle2" color="text.secondary">
+                        Rejected
+                      </Typography>
+                      <Typography>{formatDate(selectedRequest.rejectedAt)}</Typography>
+                    </Grid>
+                  )}
+                  {selectedRequest.paidAt && (
+                    <Grid item xs={12} sm={6}>
+                      <Typography variant="subtitle2" color="text.secondary">
+                        Paid
+                      </Typography>
+                      <Typography>{formatDate(selectedRequest.paidAt)}</Typography>
+                    </Grid>
+                  )}
+                </Grid>
+                {selectedRequest.rejectionReason && (
+                  <>
+                    <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2 }}>
+                      Rejection reason
+                    </Typography>
+                    <Typography>{selectedRequest.rejectionReason}</Typography>
+                  </>
+                )}
+                <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
+                  Expiry returns are accepted at {EXPIRY_RETURN_DISCOUNT_PERCENT}% discount on the billed rate.
+                  Scheme free units refund ₹0.
                 </Typography>
-                <Typography>
-                  {selectedRequest.retailerName || selectedRequest.retailerEmail} ({selectedRequest.retailerEmail})
-                </Typography>
-                <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2 }}>
-                  Total Amount
-                </Typography>
-                <Typography variant="h6">{formatAmount(selectedRequest.totalRefundAmount)}</Typography>
                 {selectedRequest.soNotes && (
                   <>
                     <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2 }}>
@@ -357,30 +561,169 @@ export const ExpiryReturnsPage: React.FC = () => {
                 <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2 }}>
                   Items
                 </Typography>
-                <TableContainer component={Paper} variant="outlined" sx={{ mt: 1 }}>
+                {blockedItems.length > 0 && (
+                  <Alert severity="error" sx={{ mt: 1 }}>
+                    Non-returnable item(s) cannot be expiry returned: {blockedItems.join(', ')}.
+                  </Alert>
+                )}
+                <TableContainer component={Paper} variant="outlined" sx={{ mt: 1, overflowX: 'auto' }}>
                   <Table size="small">
                     <TableHead>
                       <TableRow>
                         <TableCell>Medicine</TableCell>
+                        <TableCell>Order</TableCell>
                         <TableCell>Batch</TableCell>
+                        <TableCell>Expiry</TableCell>
                         <TableCell align="right">Qty</TableCell>
-                        <TableCell align="right">Unit Price</TableCell>
+                        <TableCell align="right">Paid</TableCell>
+                        <TableCell align="right">Free</TableCell>
+                        <TableCell align="right">MRP</TableCell>
+                        <TableCell align="right">Purchase rate</TableCell>
+                        <TableCell align="right">Trade disc.</TableCell>
+                        <TableCell align="right">GST</TableCell>
+                        <TableCell align="right">Billed rate</TableCell>
+                        <TableCell align="right">Discount</TableCell>
+                        <TableCell align="right">Refund / unit</TableCell>
                         <TableCell align="right">Amount</TableCell>
                       </TableRow>
                     </TableHead>
                     <TableBody>
-                      {selectedRequest.items?.map((it, idx) => (
-                        <TableRow key={idx}>
-                          <TableCell>{it.medicineName}</TableCell>
-                          <TableCell>{it.batchNumber}</TableCell>
-                          <TableCell align="right">{it.quantity}</TableCell>
-                          <TableCell align="right">₹{it.unitRefundPrice}</TableCell>
-                          <TableCell align="right">{formatAmount(it.refundAmount)}</TableCell>
-                        </TableRow>
-                      ))}
+                      {selectedRequest.items?.map((it, idx) => {
+                        const orderId = String(it.orderId || '').trim();
+                        const paidQty =
+                          it.paidQuantity != null ? it.paidQuantity : it.freeQuantity ? Math.max(0, it.quantity - it.freeQuantity) : it.quantity;
+                        const freeQty = it.freeQuantity != null ? it.freeQuantity : 0;
+                        const pricing = expiryReturnLinePricing(
+                          orderId ? ordersById[orderId] : undefined,
+                          it,
+                          medicinesById[String(it.medicineId || '').trim()]
+                        );
+                        return (
+                          <TableRow key={idx}>
+                            <TableCell>
+                              {it.medicineName}
+                              {blockedItems.includes(
+                                `${it.medicineName || it.medicineId || 'Unknown item'}${
+                                  String(it.batchNumber || '').trim()
+                                    ? ` (batch ${String(it.batchNumber).trim()})`
+                                    : ''
+                                }`
+                              ) ? (
+                                <Chip size="small" label="Non-returnable" color="warning" sx={{ ml: 1 }} />
+                              ) : null}
+                            </TableCell>
+                            <TableCell>
+                              {orderId ? (
+                                <Button
+                                  size="small"
+                                  onClick={() => navigate(`/orders/${orderId}`)}
+                                  sx={{ textTransform: 'none', px: 0, minWidth: 0 }}
+                                >
+                                  {orderLabels[orderId] || orderId}
+                                </Button>
+                              ) : (
+                                '—'
+                              )}
+                            </TableCell>
+                            <TableCell>{it.batchNumber || '—'}</TableCell>
+                            <TableCell>{formatExpiry(it.expiryDate)}</TableCell>
+                            <TableCell align="right">{it.quantity}</TableCell>
+                            <TableCell align="right">{paidQty}</TableCell>
+                            <TableCell align="right">{freeQty}</TableCell>
+                            <TableCell align="right">
+                              {pricing.mrp > 0 ? formatAmount(pricing.mrp) : '—'}
+                            </TableCell>
+                            <TableCell align="right">
+                              {pricing.purchasePrice > 0 ? formatAmount(pricing.purchasePrice) : '—'}
+                            </TableCell>
+                            <TableCell align="right">
+                              {pricing.purchasePrice > 0 ? formatPercent(pricing.discountPercentage) : '—'}
+                            </TableCell>
+                            <TableCell align="right">
+                              {pricing.gstRate > 0 ? formatPercent(pricing.gstRate) : '—'}
+                            </TableCell>
+                            <TableCell align="right">
+                              {pricing.billedUnitPrice > 0
+                                ? formatAmount(pricing.billedUnitPrice)
+                                : it.billedUnitPrice != null
+                                  ? formatAmount(it.billedUnitPrice)
+                                  : '—'}
+                            </TableCell>
+                            <TableCell align="right">
+                              {it.expiryDiscountPercent != null
+                                ? `${it.expiryDiscountPercent}%`
+                                : `${EXPIRY_RETURN_DISCOUNT_PERCENT}%`}
+                            </TableCell>
+                            <TableCell align="right">{formatAmount(it.unitRefundPrice)}</TableCell>
+                            <TableCell align="right">{formatAmount(it.refundAmount)}</TableCell>
+                          </TableRow>
+                        );
+                      })}
                     </TableBody>
                   </Table>
                 </TableContainer>
+                <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2 }}>
+                  Price calculation
+                </Typography>
+                {(selectedRequest.items || []).map((it, idx) => {
+                  const orderId = String(it.orderId || '').trim();
+                  const paidQty =
+                    it.paidQuantity != null
+                      ? it.paidQuantity
+                      : it.freeQuantity
+                        ? Math.max(0, it.quantity - it.freeQuantity)
+                        : it.quantity;
+                  const freeQty = it.freeQuantity != null ? it.freeQuantity : 0;
+                  const pricing = expiryReturnLinePricing(
+                    orderId ? ordersById[orderId] : undefined,
+                    it,
+                    medicinesById[String(it.medicineId || '').trim()]
+                  );
+                  const billed = pricing.billedUnitPrice || Number(it.billedUnitPrice) || 0;
+                  const discountPercent = it.expiryDiscountPercent ?? EXPIRY_RETURN_DISCOUNT_PERCENT;
+                  const discountAmount = billed > 0 ? expiryReturnDiscountAmount(billed) : 0;
+                  return (
+                    <Paper key={`calc-${idx}`} variant="outlined" sx={{ mt: 1, p: 1.5 }}>
+                      <Typography fontWeight={600}>{it.medicineName}</Typography>
+                      <Typography variant="body2" color="text.secondary">
+                        Batch {it.batchNumber || '—'} · Qty {it.quantity} ({paidQty} paid + {freeQty} free)
+                      </Typography>
+                      <Box sx={{ mt: 1, display: 'grid', gap: 0.5 }}>
+                        <Typography variant="body2">
+                          MRP: {pricing.mrp > 0 ? formatAmount(pricing.mrp) : '—'}
+                        </Typography>
+                        <Typography variant="body2">
+                          Purchase rate: {pricing.purchasePrice > 0 ? formatAmount(pricing.purchasePrice) : '—'}
+                        </Typography>
+                        <Typography variant="body2">
+                          Trade discount:{' '}
+                          {pricing.purchasePrice > 0 ? formatPercent(pricing.discountPercentage) : '—'}
+                        </Typography>
+                        <Typography variant="body2">
+                          GST: {pricing.gstRate > 0 ? formatPercent(pricing.gstRate) : '—'}
+                        </Typography>
+                        <Typography variant="body2">
+                          Billed rate:{' '}
+                          {pricing.purchasePrice > 0
+                            ? `${formatAmount(pricing.purchasePrice)} × (1 − ${formatPercent(pricing.discountPercentage)}) × (1 + ${formatPercent(pricing.gstRate)}) = ${billed > 0 ? formatAmount(billed) : '—'}`
+                            : billed > 0
+                              ? formatAmount(billed)
+                              : '—'}
+                        </Typography>
+                        <Typography variant="body2">
+                          Expiry discount {discountPercent}%: {billed > 0 ? `− ${formatAmount(discountAmount)}` : '—'}
+                        </Typography>
+                        <Typography variant="body2">
+                          Refund / unit: {billed > 0 ? formatAmount(billed) : '—'} −{' '}
+                          {billed > 0 ? formatAmount(discountAmount) : '—'} = {formatAmount(it.unitRefundPrice)}
+                        </Typography>
+                        <Typography variant="body2" fontWeight={700}>
+                          Line refund: {paidQty} × {formatAmount(it.unitRefundPrice)} = {formatAmount(it.refundAmount)}
+                        </Typography>
+                      </Box>
+                    </Paper>
+                  );
+                })}
                 {selectedRequest.status === 'paid' && selectedRequest.paymentReferenceNumber && (
                   <>
                     <Typography variant="subtitle2" color="text.secondary" sx={{ mt: 2 }}>
@@ -388,7 +731,7 @@ export const ExpiryReturnsPage: React.FC = () => {
                     </Typography>
                     <Typography>
                       Ref: {selectedRequest.paymentReferenceNumber} | {selectedRequest.paymentMethod || 'N/A'} |{' '}
-                      {formatDate(selectedRequest.paymentDate)}
+                      {formatDate(selectedRequest.paymentDate || selectedRequest.paidAt)}
                     </Typography>
                   </>
                 )}
@@ -409,8 +752,8 @@ export const ExpiryReturnsPage: React.FC = () => {
                   <Button
                     color="success"
                     variant="contained"
-                    onClick={() => handleApprove(selectedRequest)}
-                    disabled={approveMutation.isPending}
+                    onClick={() => void handleApprove(selectedRequest)}
+                    disabled={approveMutation.isPending || blockedItems.length > 0}
                   >
                     {approveMutation.isPending ? 'Approving...' : 'Approve'}
                   </Button>

@@ -29,19 +29,22 @@ function resolvePackaging(med?: { unit?: string; description?: string } | null):
   return packaging || '—';
 }
 
-async function loadPackagingByMedicineId(
+async function loadCatalogForPendingExport(
   medicineIds: Iterable<string>
-): Promise<Map<string, string>> {
+): Promise<Map<string, { packaging: string; stock: number }>> {
   const ids = [...new Set([...medicineIds].map((id) => String(id || '').trim()).filter(Boolean))];
-  const map = new Map<string, string>();
+  const map = new Map<string, { packaging: string; stock: number }>();
   if (!ids.length) return map;
   try {
     const meds = await getMedicinesByIdsWithBatches(ids);
     for (const med of meds) {
-      map.set(med.id, resolvePackaging(med));
+      map.set(med.id, {
+        packaging: resolvePackaging(med),
+        stock: typeof med.stock === 'number' ? med.stock : med.currentStock ?? 0,
+      });
     }
   } catch (error) {
-    console.warn('Failed to load packaging for pending-order export:', error);
+    console.warn('Failed to load catalog for pending-order export:', error);
   }
   return map;
 }
@@ -60,7 +63,7 @@ export const exportPendingOrdersByStore = async (
 
   const storeById = new Map(stores.map((s) => [s.id, s]));
 
-  const packagingByMedicineId = await loadPackagingByMedicineId(
+  const catalogByMedicineId = await loadCatalogForPendingExport(
     pendingOrders.flatMap((order) =>
       (order.medicines || []).map((m) => m.medicineId).filter(Boolean)
     )
@@ -76,6 +79,7 @@ export const exportPendingOrdersByStore = async (
       medicineName: string;
       packaging: string;
       quantity: number;
+      stock: number | '';
       shopNameForSort: string;
     }
   >();
@@ -90,8 +94,9 @@ export const exportPendingOrdersByStore = async (
     for (const medicine of order.medicines) {
       const medKey = medicine.medicineId?.trim() || medicine.name.trim().toLowerCase();
       const key = `${storeId}|${medKey}`;
+      const catalog = medicine.medicineId ? catalogByMedicineId.get(medicine.medicineId) : undefined;
       const packaging =
-        (medicine.medicineId && packagingByMedicineId.get(medicine.medicineId)) ||
+        catalog?.packaging ||
         medicine.requestedUnit?.trim() ||
         '—';
 
@@ -105,6 +110,7 @@ export const exportPendingOrdersByStore = async (
           medicineName: medicine.name,
           packaging,
           quantity: medicine.quantity || 0,
+          stock: catalog ? catalog.stock : '',
           shopNameForSort: shopName,
         });
       }
@@ -118,7 +124,7 @@ export const exportPendingOrdersByStore = async (
   });
 
   const excelData: (string | number)[][] = [
-    ['S.No', 'Store Code', 'Town / District', 'Shop Name', 'Medicine Name', 'Packaging', 'Quantity'],
+    ['S.No', 'Store Code', 'Town / District', 'Shop Name', 'Medicine Name', 'Packaging', 'Quantity', 'Current Stock'],
   ];
 
   rows.forEach((row, index) => {
@@ -130,12 +136,22 @@ export const exportPendingOrdersByStore = async (
       row.medicineName,
       row.packaging,
       row.quantity || '',
+      row.stock,
     ]);
   });
 
   const wb = XLSX.utils.book_new();
   const ws = XLSX.utils.aoa_to_sheet(excelData);
-  ws['!cols'] = [{ wch: 6 }, { wch: 12 }, { wch: 28 }, { wch: 35 }, { wch: 40 }, { wch: 18 }, { wch: 10 }];
+  ws['!cols'] = [
+    { wch: 6 },
+    { wch: 12 },
+    { wch: 28 },
+    { wch: 35 },
+    { wch: 40 },
+    { wch: 18 },
+    { wch: 10 },
+    { wch: 14 },
+  ];
   XLSX.utils.book_append_sheet(wb, ws, 'Pending Orders');
 
   const dateStr = istDateStampCompact();

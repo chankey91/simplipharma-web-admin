@@ -12,17 +12,25 @@ import {
   db,
   auth,
 } from './firebase';
-import { addStockBatch, restoreStockToBatch } from './inventory';
+import { addStockBatch, getMedicinesByIdsWithBatches, restoreStockToBatch } from './inventory';
+import { getOrderById } from './orders';
+import { nonReturnableExpiryItemLabels } from '../utils/expiryReturnEligibility';
+import { priceExpiryReturnItem } from '../utils/expiryReturnDiscount';
 
 export interface ExpiryReturnItem {
   medicineId: string;
   medicineName: string;
   batchNumber: string;
+  mrp?: number;
   quantity: number;
   expiryDate: Date | any;
   unitRefundPrice: number;
   refundAmount: number;
   orderId?: string;
+  billedUnitPrice?: number;
+  expiryDiscountPercent?: number;
+  paidQuantity?: number;
+  freeQuantity?: number;
 }
 
 export type ExpiryReturnStatus = 'pending' | 'approved' | 'rejected' | 'paid';
@@ -129,6 +137,35 @@ export const getExpiryReturnsInRange = async (
   }
 };
 
+export const priceExpiryReturnItems = async (
+  items: ExpiryReturnItem[]
+): Promise<ExpiryReturnItem[]> => {
+  const orderIds = [...new Set(items.map((item) => String(item.orderId || '').trim()).filter(Boolean))];
+  const orders = await Promise.all(orderIds.map((orderId) => getOrderById(orderId)));
+  const orderById = new Map(
+    orders.filter((order): order is NonNullable<typeof order> => Boolean(order)).map((order) => [order.id, order])
+  );
+  return items.map((item) =>
+    priceExpiryReturnItem(item, item.orderId ? orderById.get(item.orderId) : undefined)
+  );
+};
+
+export const listNonReturnableExpiryReturnItems = async (
+  items: ExpiryReturnItem[]
+): Promise<string[]> => {
+  const orderIds = [...new Set(items.map((item) => String(item.orderId || '').trim()).filter(Boolean))];
+  const medicineIds = [...new Set(items.map((item) => String(item.medicineId || '').trim()).filter(Boolean))];
+  const [orders, medicines] = await Promise.all([
+    Promise.all(orderIds.map((orderId) => getOrderById(orderId))),
+    getMedicinesByIdsWithBatches(medicineIds),
+  ]);
+  const orderById = new Map(
+    orders.filter((order): order is NonNullable<typeof order> => Boolean(order)).map((order) => [order.id, order])
+  );
+  const medicineById = new Map(medicines.map((medicine) => [medicine.id, medicine]));
+  return nonReturnableExpiryItemLabels(items, orderById, medicineById);
+};
+
 export const approveExpiryReturnRequest = async (requestId: string): Promise<void> => {
   const reqRef = doc(db, 'expiry_return_requests', requestId);
 
@@ -150,6 +187,14 @@ export const approveExpiryReturnRequest = async (requestId: string): Promise<voi
       .join(', ');
     throw new Error(`Batch number missing for expiry return item(s): ${names}. Please capture batch in return request.`);
   }
+
+  const blocked = await listNonReturnableExpiryReturnItems(reqData.items || []);
+  if (blocked.length > 0) {
+    throw new Error(`Non-returnable item(s) cannot be expiry returned: ${blocked.join(', ')}.`);
+  }
+
+  const pricedItems = await priceExpiryReturnItems(reqData.items || []);
+  const totalRefundAmount = pricedItems.reduce((sum, item) => sum + (Number(item.refundAmount) || 0), 0);
 
   // Restore inventory on approval by medicine+batch.
   const restoreMap = new Map<string, { medicineId: string; batchNumber: string; quantity: number; expiryDate?: unknown }>();
@@ -190,6 +235,8 @@ export const approveExpiryReturnRequest = async (requestId: string): Promise<voi
   }
 
   await updateDoc(reqRef, {
+    items: pricedItems,
+    totalRefundAmount,
     status: 'approved',
     approvedBy: auth.currentUser?.uid,
     approvedAt: serverTimestamp(),
