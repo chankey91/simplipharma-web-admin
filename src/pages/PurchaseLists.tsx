@@ -89,7 +89,7 @@ export const PurchaseListsPage: React.FC = () => {
       const eliminated = result.eliminatedCount ?? 0;
       const reduced = result.reducedCount ?? 0;
       if (result.itemCount === 0) {
-        await alert(result.message || 'Nothing to publish — all need is covered or no pending orders.', {
+        await alert(result.message || 'Nothing to publish — all need is covered or no picked up orders.', {
           severity: 'info',
         });
       } else {
@@ -163,7 +163,7 @@ export const PurchaseListsPage: React.FC = () => {
       </Box>
       <Box display="flex" justifyContent="space-between" alignItems="flex-start" mb={2}>
         <Typography variant="body2" color="text.secondary" sx={{ maxWidth: 720 }}>
-          Auto-published daily at 12:00 and 15:00 IST from today&apos;s pending orders.
+          Auto-published daily at 12:00 and 15:00 IST from today&apos;s picked up orders.
           Each run uses net remaining need (already-found quantities are excluded).
         </Typography>
         <Button
