@@ -1,4 +1,18 @@
-import { collection, getDocs, getDoc, doc, query, where, orderBy, db, functions } from './firebase';
+import {
+  collection,
+  getDocs,
+  getDoc,
+  doc,
+  query,
+  where,
+  orderBy,
+  onSnapshot,
+  updateDoc,
+  serverTimestamp,
+  db,
+  functions,
+  auth,
+} from './firebase';
 import { httpsCallable } from 'firebase/functions';
 import type { PurchaseItemStatus } from '../utils/purchaseListStatus';
 
@@ -53,7 +67,7 @@ export interface PurchaseListItem {
     foundQty: number;
   }>;
   deals?: Array<{
-    priority: 'P1' | 'P2' | 'P3' | 'P4' | 'P5';
+    priority: string;
     vendorId: string;
     vendorName: string;
     productName: string;
@@ -171,4 +185,79 @@ export async function getPurchaseListItems(listId: string): Promise<PurchaseList
         ...d.data(),
       }) as PurchaseListItem
   );
+}
+
+export function subscribeOpenPurchaseLists(
+  onData: (lists: PurchaseList[]) => void,
+  onError?: (error: Error) => void
+): () => void {
+  return onSnapshot(
+    query(collection(db, 'purchaseLists'), where('status', '==', 'open')),
+    (snap) => {
+      const lists = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PurchaseList);
+      lists.sort((a, b) => String(b.toDate || '').localeCompare(String(a.toDate || '')));
+      onData(lists);
+    },
+    (error) => onError?.(error)
+  );
+}
+
+export function subscribePurchaseListItems(
+  listId: string,
+  onData: (items: PurchaseListItem[]) => void,
+  onError?: (error: Error) => void
+): () => void {
+  return onSnapshot(
+    collection(db, 'purchaseLists', listId, 'items'),
+    (snap) => {
+      onData(snap.docs.map((d) => ({ id: d.id, ...d.data() }) as PurchaseListItem));
+    },
+    (error) => onError?.(error)
+  );
+}
+
+export function itemRemainingNeed(item: PurchaseListItem): number {
+  if (typeof item.remainingQty === 'number') return Math.max(0, Math.floor(item.remainingQty));
+  return Math.max(0, Math.floor(item.totalQty || 0) - Math.floor(item.foundQty || 0));
+}
+
+export function itemIsRemaining(item: PurchaseListItem): boolean {
+  if (itemRemainingNeed(item) <= 0) return false;
+  const deals = (item.deals || []).filter((deal) => String(deal.vendorName || '').trim());
+  if (deals.length === 0) return true;
+  const index =
+    typeof item.currentVendorIndex === 'number' ? Math.floor(item.currentVendorIndex) : 0;
+  return index >= deals.length;
+}
+
+/** Send a leftover line back to the purchase app under a new vendor. */
+export async function assignRemainingItemVendor(
+  listId: string,
+  item: PurchaseListItem,
+  vendor: { id: string; vendorName: string }
+): Promise<void> {
+  const deals = [...(item.deals || [])];
+  deals.push({
+    priority: `P${deals.length + 1}`,
+    vendorId: vendor.id,
+    vendorName: vendor.vendorName.trim(),
+    productName: item.medicineName,
+    pack: '',
+    stockQty: 0,
+    rate: null,
+    effectiveRate: null,
+    scheme: '',
+    coversNeed: false,
+    preference: deals.length + 1,
+  });
+  await updateDoc(doc(db, 'purchaseLists', listId, 'items', item.id), {
+    deals,
+    currentVendorIndex: deals.length - 1,
+    assignedVendorId: vendor.id,
+    assignedVendorName: vendor.vendorName.trim(),
+    remainingClosed: false,
+    status: 'pending',
+    updatedBy: auth.currentUser?.uid || 'admin',
+    updatedAt: serverTimestamp(),
+  });
 }

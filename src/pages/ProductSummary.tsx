@@ -28,7 +28,7 @@ import { getOrdersInRange, markOrdersPickedUp } from '../services/orders';
 import { submitProductSummaryVendorPlan } from '../services/productSummaryPlan';
 import {
   buildPendingOrdersProductSummaryRows,
-  exportPendingOrdersProductSummary,
+  exportProductSummaryRows,
   type ProductSummaryRow,
   type ProductSummaryVendorSlot,
 } from '../utils/export';
@@ -72,7 +72,7 @@ export const ProductSummaryPage: React.FC = () => {
   const [toDateTime, setToDateTime] = useState(defaultRange.toDateTime);
   const [firmFilter, setFirmFilter] = useState(searchParams.get('firm') || 'All');
   const [includePickedUp, setIncludePickedUp] = useState(true);
-  const [markPickedUp, setMarkPickedUp] = useState(false);
+  const [markPickedUp, setMarkPickedUp] = useState(true);
   const [search, setSearch] = useState('');
   const [rows, setRows] = useState<ProductSummaryRow[]>([]);
   const [slots, setSlots] = useState<SlotMap>({});
@@ -189,8 +189,11 @@ export const ProductSummaryPage: React.FC = () => {
     try {
       const fromStamp = fromDateTime.replace(/[-:T]/g, '');
       const toStamp = toDateTime.replace(/[-:T]/g, '');
-      await exportPendingOrdersProductSummary(
-        loadedOrders,
+      await exportProductSummaryRows(
+        rows.map((row) => ({
+          ...row,
+          vendorNames: (slots[row.key] || emptySlots()).map((slot) => slot.vendorName.trim()),
+        })),
         `pending-orders-product-summary-${fromStamp}-${toStamp}`
       );
     } catch (error: unknown) {
@@ -208,8 +211,20 @@ export const ProductSummaryPage: React.FC = () => {
       await alert('Sign in required to submit the purchase plan', { severity: 'warning' });
       return;
     }
+    const pendingIds = loadedOrders.filter((order) => order.status === 'Pending').map((order) => order.id);
+    if (pendingIds.length > 0 && !markPickedUp) {
+      await alert(
+        'Purchase app shows picked up orders only. Turn on “Mark these pending orders as Picked up” to publish this summary.',
+        { severity: 'warning' }
+      );
+      return;
+    }
     setSubmitting(true);
     try {
+      let marked = 0;
+      if (markPickedUp && pendingIds.length > 0) {
+        marked = await markOrdersPickedUp(pendingIds, uid);
+      }
       const result = await submitProductSummaryVendorPlan({
         rows: rows.map((row) => ({
           ...row,
@@ -219,13 +234,8 @@ export const ProductSummaryPage: React.FC = () => {
         toDate: toDateTime.slice(0, 10),
         createdBy: uid,
       });
-      let marked = 0;
-      if (markPickedUp) {
-        const pendingIds = loadedOrders.filter((order) => order.status === 'Pending').map((order) => order.id);
-        if (pendingIds.length > 0) marked = await markOrdersPickedUp(pendingIds, uid);
-      }
       await alert(
-        `Submitted ${rows.length} products to the purchase app` +
+        `Published ${rows.length} products to the purchase app` +
           (result.created ? ` (${result.created} new lines)` : '') +
           (marked ? `. ${marked} pending order(s) marked as Picked up.` : '.'),
         { severity: 'success' }
@@ -295,7 +305,7 @@ export const ProductSummaryPage: React.FC = () => {
         <Button
           variant="outlined"
           startIcon={<Download />}
-          disabled={exporting || loadedOrders.length === 0}
+          disabled={exporting || rows.length === 0}
           onClick={() => void handleDownload()}
         >
           {exporting ? 'Exporting…' : 'Download Excel'}
@@ -319,6 +329,8 @@ export const ProductSummaryPage: React.FC = () => {
               <TableCell>Medicine</TableCell>
               <TableCell>Need</TableCell>
               <TableCell>Stock</TableCell>
+              <TableCell>Last scheme</TableCell>
+              <TableCell>Best discount vendor</TableCell>
               {PRIORITIES.map((priority) => (
                 <TableCell key={priority} sx={{ minWidth: 180 }}>
                   {priority}
@@ -329,7 +341,7 @@ export const ProductSummaryPage: React.FC = () => {
           <TableBody>
             {visibleRows.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={8}>
+                <TableCell colSpan={10}>
                   <Typography color="text.secondary" sx={{ py: 2 }}>
                     No products in this range.
                   </Typography>
@@ -348,6 +360,8 @@ export const ProductSummaryPage: React.FC = () => {
                   </TableCell>
                   <TableCell>{row.totalQty}</TableCell>
                   <TableCell>{row.stock === '' ? '—' : row.stock}</TableCell>
+                  <TableCell>{row.lastScheme}</TableCell>
+                  <TableCell>{row.bestDiscountVendor}</TableCell>
                   {PRIORITIES.map((priority, index) => {
                     const current = slots[row.key]?.[index] || { vendorId: '', vendorName: '' };
                     const selected =

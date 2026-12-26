@@ -504,16 +504,15 @@ export async function buildPendingOrdersProductSummaryRows(
  * Includes vendor that historically gave the highest purchase discount for that medicine.
  * Caller should pass the already date-/status-filtered order list.
  */
-export const exportPendingOrdersProductSummary = async (
-  orders: Order[],
+export async function exportProductSummaryRows(
+  rows: Array<ProductSummaryRow & { vendorNames?: string[] }>,
   filename: string = 'orders-product-summary'
-) => {
-  if (orders.length === 0) {
+) {
+  if (rows.length === 0) {
     await appAlert('No orders found for the selected date range', { severity: 'warning' });
     return;
   }
 
-  const rows = await buildPendingOrdersProductSummaryRows(orders);
   const excelData: (string | number)[][] = [
     [
       'S.No',
@@ -535,7 +534,8 @@ export const exportPendingOrdersProductSummary = async (
   ];
 
   rows.forEach((row, index) => {
-    const [p1 = '', p2 = '', p3 = '', p4 = '', p5 = ''] = row.suggestedVendorNames;
+    const names = row.vendorNames?.length ? row.vendorNames : row.suggestedVendorNames;
+    const [p1 = '', p2 = '', p3 = '', p4 = '', p5 = ''] = names;
     excelData.push(
       [
         index + 1,
@@ -590,6 +590,19 @@ export const exportPendingOrdersProductSummary = async (
 
   const dateStr = istDateStampCompact();
   XLSX.writeFile(wb, `${filename}-${dateStr}.xlsx`);
+}
+
+export const exportPendingOrdersProductSummary = async (
+  orders: Order[],
+  filename: string = 'orders-product-summary'
+) => {
+  if (orders.length === 0) {
+    await appAlert('No orders found for the selected date range', { severity: 'warning' });
+    return;
+  }
+
+  const rows = await buildPendingOrdersProductSummaryRows(orders);
+  await exportProductSummaryRows(rows, filename);
 };
 
 /**

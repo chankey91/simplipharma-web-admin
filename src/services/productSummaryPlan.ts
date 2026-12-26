@@ -1,4 +1,4 @@
-import { addDoc, collection, db, doc, serverTimestamp, setDoc, writeBatch } from './firebase';
+import { addDoc, collection, db, doc, serverTimestamp, setDoc, updateDoc, writeBatch } from './firebase';
 import { getOpenPurchaseLists, getPurchaseListItems, type PurchaseListItem } from './purchaseLists';
 import type { ProductSummaryRow, ProductSummaryVendorSlot } from '../utils/export';
 
@@ -35,6 +35,16 @@ function dealsFromVendors(vendors: ProductSummaryVendorSlot[], needQty: number) 
     }));
 }
 
+function sortOpenListsLikePurchaseApp<T extends { toDate?: string; source?: string; publishedAt?: unknown }>(
+  lists: T[]
+): T[] {
+  return [...lists].sort((a, b) => {
+    const byDate = String(b.toDate || '').localeCompare(String(a.toDate || ''));
+    if (byDate !== 0) return byDate;
+    return String(b.source || '').localeCompare(String(a.source || ''));
+  });
+}
+
 async function ensureOpenList(args: {
   fromDate: string;
   toDate: string;
@@ -42,8 +52,27 @@ async function ensureOpenList(args: {
   itemCount: number;
   totalQtyNeeded: number;
 }): Promise<string> {
-  const open = await getOpenPurchaseLists();
-  if (open[0]?.id) return open[0].id;
+  const open = sortOpenListsLikePurchaseApp(await getOpenPurchaseLists());
+  if (open[0]?.id) {
+    await updateDoc(doc(db, 'purchaseLists', open[0].id), {
+      fromDate: args.fromDate,
+      toDate: args.toDate,
+      source: 'manual-admin',
+      lastMergeSource: 'manual-admin',
+      publishedAt: serverTimestamp(),
+      itemCount: args.itemCount,
+      totalQtyNeeded: args.totalQtyNeeded,
+      updatedAt: serverTimestamp(),
+    });
+    for (const extra of open.slice(1)) {
+      await updateDoc(doc(db, 'purchaseLists', extra.id), {
+        status: 'superseded',
+        supersededAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return open[0].id;
+  }
   const ref = await addDoc(collection(db, 'purchaseLists'), {
     fromDate: args.fromDate,
     toDate: args.toDate,
