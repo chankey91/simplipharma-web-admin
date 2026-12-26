@@ -54,7 +54,7 @@ function orderReference(orderId: string): string {
   return orderId.length > 8 ? orderId.slice(-8).toUpperCase() : orderId.toUpperCase();
 }
 
-async function loadPendingOrdersInRange(
+async function loadPickedUpOrdersInRange(
   db: FirebaseFirestore.Firestore,
   startMs: number,
   endMs: number,
@@ -65,15 +65,15 @@ async function loadPendingOrdersInRange(
   try {
     const snap = await db
       .collection('orders')
-      .where('status', '==', 'Pending')
+      .where('status', '==', 'Picked up')
       .where('orderDate', '>=', start)
       .where('orderDate', '<', end)
       .limit(maxDocs)
       .get();
     return snap.docs;
   } catch (err) {
-    console.warn('purchaseListJob: compound query failed, scanning Pending orders:', err);
-    const snap = await db.collection('orders').where('status', '==', 'Pending').limit(maxDocs).get();
+    console.warn('purchaseListJob: compound query failed, scanning Picked up orders:', err);
+    const snap = await db.collection('orders').where('status', '==', 'Picked up').limit(maxDocs).get();
     return snap.docs.filter((doc) => {
       const raw = doc.data().orderDate;
       const ms =
@@ -261,7 +261,7 @@ export async function publishNetPurchaseListForDay(args: {
   const { startMs } = istDayRangeMs(fromDate);
   const { endMs } = istDayRangeMs(toDate);
 
-  const orderDocs = await loadPendingOrdersInRange(db, startMs, endMs);
+  const orderDocs = await loadPickedUpOrdersInRange(db, startMs, endMs);
   const grossRows = await aggregateGrossNeed(db, orderDocs);
   const covered = await sumCoveredQtyByKey(db);
 
@@ -313,8 +313,8 @@ export async function publishNetPurchaseListForDay(args: {
       toDate,
       message:
         orderDocs.length === 0
-          ? 'No pending orders for the selected dates'
-          : 'All pending product need is already covered by purchase officer findings',
+          ? 'No picked up orders for the selected dates'
+          : 'All picked up product need is already covered by purchase officer findings',
     };
   }
 
@@ -370,7 +370,7 @@ async function runScheduledPublish(source: string): Promise<void> {
   console.log(`[${source}]`, JSON.stringify(result));
 }
 
-/** Daily 12:00 Asia/Kolkata — first purchase run from today's pending orders */
+/** Daily 12:00 Asia/Kolkata — first purchase run from today's picked up orders */
 export const scheduledPurchaseListNoon = ff
   .runWith({ minInstances: 0, memory: '512MB', timeoutSeconds: 540 })
   .pubsub.schedule('0 12 * * *')
@@ -379,7 +379,7 @@ export const scheduledPurchaseListNoon = ff
     await runScheduledPublish('scheduled-12');
   });
 
-/** Daily 15:00 Asia/Kolkata — refresh remaining need (excludes already found qty) */
+/** Daily 15:00 Asia/Kolkata — refresh remaining picked up need (excludes already found qty) */
 export const scheduledPurchaseListAfternoon = ff
   .runWith({ minInstances: 0, memory: '512MB', timeoutSeconds: 540 })
   .pubsub.schedule('0 15 * * *')
@@ -535,9 +535,9 @@ export async function propagateManufacturerAvailability(args: {
     return null;
   };
 
-  // Always supplement with a capped same-day Pending scan (fast, bounded)
+  // Always supplement with a capped same-day Picked up scan (fast, bounded)
   {
-    const orderDocs = await loadPendingOrdersInRange(db, startMs, endMs, 250);
+    const orderDocs = await loadPickedUpOrdersInRange(db, startMs, endMs, 250);
     for (const snap of orderDocs) {
       const medicines = Array.isArray(snap.data().medicines) ? snap.data().medicines : [];
       const hit = medicines.some((m: Record<string, unknown>) => Boolean(lineMatchesAvailability(m)));

@@ -317,19 +317,36 @@ function productAggregateKey(medicine: Order['medicines'][number]): string {
   return `name:${medicine.name.trim().toLowerCase()}`;
 }
 
+export type ProductSummaryVendorSlot = {
+  vendorId: string;
+  vendorName: string;
+};
+
+export type ProductSummaryRow = {
+  key: string;
+  medicineId: string;
+  productId: string;
+  medicineName: string;
+  manufacturer: string;
+  packaging: string;
+  totalQty: number;
+  stock: number | '';
+  lastScheme: string;
+  bestDiscountVendor: string;
+  imageUrl: string;
+  orderIds: string[];
+  orderNumbers: string[];
+  suggestedVendorNames: string[];
+};
+
 /**
  * One row per product with total quantity across the given orders (no store details).
- * Includes vendor that historically gave the highest purchase discount for that medicine.
  * Caller should pass the already date-/status-filtered order list.
  */
-export const exportPendingOrdersProductSummary = async (
-  orders: Order[],
-  filename: string = 'orders-product-summary'
-) => {
-  if (orders.length === 0) {
-    await appAlert('No orders found for the selected date range', { severity: 'warning' });
-    return;
-  }
+export async function buildPendingOrdersProductSummaryRows(
+  orders: Order[]
+): Promise<ProductSummaryRow[]> {
+  if (orders.length === 0) return [];
 
   const medicineMap = new Map<
     string,
@@ -387,6 +404,7 @@ export const exportPendingOrdersProductSummary = async (
       demandImageUrl: string;
       demandIds: Set<string>;
       orderIds: Set<string>;
+      orderNumbers: Set<string>;
     }
   >();
 
@@ -404,6 +422,7 @@ export const exportPendingOrdersProductSummary = async (
       if (existing) {
         existing.totalQty += qty;
         existing.orderIds.add(order.id);
+        if (order.id) existing.orderNumbers.add(order.id);
         if (linePhoto && !existing.demandImageUrl) existing.demandImageUrl = linePhoto;
         if (demandId) existing.demandIds.add(demandId);
       } else {
@@ -419,6 +438,7 @@ export const exportPendingOrdersProductSummary = async (
           demandImageUrl: linePhoto,
           demandIds: new Set(demandId ? [demandId] : []),
           orderIds: new Set(order.id ? [order.id] : []),
+          orderNumbers: new Set(order.id ? [order.id] : []),
         });
       }
     }
@@ -445,6 +465,54 @@ export const exportPendingOrdersProductSummary = async (
     console.warn('Failed to load live stock for vendor columns:', error);
   }
 
+  const summaryRows: ProductSummaryRow[] = [];
+  for (const row of rows) {
+    const best = row.medicineId ? bestDiscountByMedicineId.get(row.medicineId) : undefined;
+    const lastPurchase = row.medicineId ? lastPurchaseByMedicineId.get(row.medicineId) : undefined;
+    const history = row.medicineId ? pastVendorsByMedicineId.get(row.medicineId) || [] : [];
+    const live = liveByName.get(row.medicineName) || [];
+    const demandUrl = row.demandImageUrl
+      ? await clickableSummaryImageUrl(row.demandImageUrl, summaryImageKey(row))
+      : '';
+    const imageUrl =
+      demandUrl ||
+      (row.productImageUrl ? await clickableSummaryImageUrl(row.productImageUrl, summaryImageKey(row)) : '');
+    summaryRows.push({
+      key: row.medicineId.trim()
+        ? `med:${row.medicineId.trim()}`
+        : `name:${row.medicineName.trim().toLowerCase()}`,
+      medicineId: row.medicineId,
+      productId: row.productId,
+      medicineName: row.medicineName,
+      manufacturer: row.manufacturer,
+      packaging: row.packaging,
+      totalQty: row.totalQty,
+      stock: row.stock,
+      lastScheme: formatPurchaseSchemeLabel(lastPurchase?.schemePaidQty, lastPurchase?.schemeFreeQty),
+      bestDiscountVendor: formatBestDiscountVendorLabel(best),
+      imageUrl,
+      orderIds: [...row.orderIds].sort(),
+      orderNumbers: [...row.orderNumbers].sort(),
+      suggestedVendorNames: suggestVendors(live, history).filter(Boolean),
+    });
+  }
+  return summaryRows;
+}
+
+/**
+ * One row per product with total quantity across the given orders (no store details).
+ * Includes vendor that historically gave the highest purchase discount for that medicine.
+ * Caller should pass the already date-/status-filtered order list.
+ */
+export async function exportProductSummaryRows(
+  rows: Array<ProductSummaryRow & { vendorNames?: string[] }>,
+  filename: string = 'orders-product-summary'
+) {
+  if (rows.length === 0) {
+    await appAlert('No orders found for the selected date range', { severity: 'warning' });
+    return;
+  }
+
   const excelData: (string | number)[][] = [
     [
       'S.No',
@@ -466,43 +534,30 @@ export const exportPendingOrdersProductSummary = async (
   ];
 
   rows.forEach((row, index) => {
-    const best = row.medicineId
-      ? bestDiscountByMedicineId.get(row.medicineId)
-      : undefined;
-    const lastPurchase = row.medicineId ? lastPurchaseByMedicineId.get(row.medicineId) : undefined;
-    const history = row.medicineId ? pastVendorsByMedicineId.get(row.medicineId) || [] : [];
-    const live = liveByName.get(row.medicineName) || [];
-    const [p1, p2, p3, p4, p5] = suggestVendors(live, history);
-    excelData.push([
-      index + 1,
-      row.productId,
-      row.medicineName,
-      row.packaging,
-      row.totalQty,
-      row.stock,
-      formatPurchaseSchemeLabel(lastPurchase?.schemePaidQty, lastPurchase?.schemeFreeQty),
-      '',
-      formatBestDiscountVendorLabel(best),
-      row.manufacturer,
-      p1,
-      p2,
-      p3,
-      p4,
-      p5,
-    ].map(excelCell));
+    const names = row.vendorNames?.length ? row.vendorNames : row.suggestedVendorNames;
+    const [p1 = '', p2 = '', p3 = '', p4 = '', p5 = ''] = names;
+    excelData.push(
+      [
+        index + 1,
+        row.productId,
+        row.medicineName,
+        row.packaging,
+        row.totalQty,
+        row.stock,
+        row.lastScheme,
+        '',
+        row.bestDiscountVendor,
+        row.manufacturer,
+        p1,
+        p2,
+        p3,
+        p4,
+        p5,
+      ].map(excelCell)
+    );
   });
 
-  const imageUrls = await Promise.all(
-    rows.map(async (row) => {
-      const demandUrl = row.demandImageUrl
-        ? await clickableSummaryImageUrl(row.demandImageUrl, summaryImageKey(row))
-        : '';
-      if (demandUrl) return demandUrl;
-      return row.productImageUrl
-        ? clickableSummaryImageUrl(row.productImageUrl, summaryImageKey(row))
-        : '';
-    })
-  );
+  const imageUrls = rows.map((row) => row.imageUrl);
   imageUrls.forEach((url, index) => {
     excelData[index + 1][7] = url;
   });
@@ -535,6 +590,19 @@ export const exportPendingOrdersProductSummary = async (
 
   const dateStr = istDateStampCompact();
   XLSX.writeFile(wb, `${filename}-${dateStr}.xlsx`);
+}
+
+export const exportPendingOrdersProductSummary = async (
+  orders: Order[],
+  filename: string = 'orders-product-summary'
+) => {
+  if (orders.length === 0) {
+    await appAlert('No orders found for the selected date range', { severity: 'warning' });
+    return;
+  }
+
+  const rows = await buildPendingOrdersProductSummaryRows(orders);
+  await exportProductSummaryRows(rows, filename);
 };
 
 /**

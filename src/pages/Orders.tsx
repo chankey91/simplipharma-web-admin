@@ -1394,12 +1394,7 @@ export const OrdersPage: React.FC = () => {
                 size="small"
                 startIcon={<Download fontSize="small" />}
                 onClick={() =>
-                  setProductSummaryDialog({
-                    open: true,
-                    markPickedUp: false,
-                    includePickedUp: false,
-                    ...getDefaultNoonToNoonRangeIST(),
-                  })
+                  navigate(`/orders/product-summary?firm=${encodeURIComponent(firmFilter)}`)
                 }
                 disabled={isExporting || isExportingProductSummary}
               >
