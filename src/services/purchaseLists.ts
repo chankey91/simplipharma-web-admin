@@ -41,6 +41,17 @@ export interface PurchaseListItem {
   productDemandIds?: string[];
   status: PurchaseItemStatus;
   foundQty: number | null;
+  remainingQty?: number;
+  currentVendorIndex?: number;
+  remainingClosed?: boolean;
+  assignedVendorId?: string;
+  assignedVendorName?: string;
+  vendorAttempts?: Array<{
+    vendorId: string;
+    vendorName: string;
+    priority: string;
+    foundQty: number;
+  }>;
   deals?: Array<{
     priority: 'P1' | 'P2' | 'P3' | 'P4' | 'P5';
     vendorId: string;

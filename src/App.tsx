@@ -28,6 +28,7 @@ const StoresPage = page(() => import('./pages/Stores'), 'StoresPage');
 const RetailerDetailsPage = page(() => import('./pages/RetailerDetails'), 'RetailerDetailsPage');
 const VendorsPage = page(() => import('./pages/Vendors'), 'VendorsPage');
 const OrdersPage = page(() => import('./pages/Orders'), 'OrdersPage');
+const ProductSummaryPage = page(() => import('./pages/ProductSummary'), 'ProductSummaryPage');
 const OrderDetailsPage = page(() => import('./pages/OrderDetails'), 'OrderDetailsPage');
 const OrderShortfallsPage = page(() => import('./pages/OrderShortfalls'), 'OrderShortfallsPage');
 const PurchaseInvoicesPage = page(() => import('./pages/PurchaseInvoices'), 'PurchaseInvoicesPage');
@@ -159,6 +160,7 @@ const router = createBrowserRouter([
   { path: '/payment-requests', element: withLayout(<PaymentRequestsPage />) },
   { path: '/vendors', element: withLayout(<VendorsPage />) },
   { path: '/orders', element: withLayout(<OrdersPage />) },
+  { path: '/orders/product-summary', element: withLayout(<ProductSummaryPage />) },
   { path: '/order-shortfalls', element: withLayout(<OrderShortfallsPage />) },
   { path: '/orders/:orderId', element: withLayout(<OrderDetailsPage />) },
   { path: '/operations', element: withLayout(<OperationsPage />) },
