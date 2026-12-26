@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Autocomplete,
   Box,
   Typography,
   Paper,
@@ -18,6 +19,7 @@ import {
   DialogActions,
   Link as MuiLink,
   LinearProgress,
+  TextField,
 } from '@mui/material';
 import { Visibility, OpenInNew, ShoppingBag, FileDownload } from '@mui/icons-material';
 import { useQuery } from '@tanstack/react-query';
@@ -28,9 +30,17 @@ import {
   getPurchaseLists,
   getPurchaseListItems,
   publishPurchaseListNet,
+  subscribeOpenPurchaseLists,
+  subscribePurchaseListItems,
+  assignRemainingItemVendor,
+  itemIsRemaining,
+  itemRemainingNeed,
   type PurchaseList,
   type PurchaseListItem,
 } from '../services/purchaseLists';
+import { useVendors } from '../hooks/useVendors';
+import { VendorFormDialog } from '../components/VendorFormDialog';
+import type { Vendor } from '../types';
 import { useTableSort } from '../hooks/useTableSort';
 import { SortableTableHeadCell } from '../components/SortableTableHeadCell';
 import { applyDirection, compareAsc } from '../utils/tableSort';
@@ -178,6 +188,8 @@ export const PurchaseListsPage: React.FC = () => {
         </Button>
       </Box>
 
+      <LivePurchaseActivity />
+
       <TableContainer component={Paper}>
         <Table size="small">
           <TableHead>
@@ -282,6 +294,222 @@ export const PurchaseListsPage: React.FC = () => {
   );
 };
 
+const ADD_VENDOR_ID = '__add_vendor__';
+
+const LivePurchaseActivity: React.FC = () => {
+  const { alert } = useAppDialog();
+  const vendorsQuery = useVendors();
+  const [lists, setLists] = useState<PurchaseList[]>([]);
+  const [listId, setListId] = useState('');
+  const [items, setItems] = useState<PurchaseListItem[]>([]);
+  const [ready, setReady] = useState(false);
+  const [assigningId, setAssigningId] = useState('');
+  const [vendorPick, setVendorPick] = useState<Record<string, Vendor | null>>({});
+  const [addVendorOpen, setAddVendorOpen] = useState(false);
+  const [pendingItemId, setPendingItemId] = useState('');
+
+  useEffect(() => {
+    return subscribeOpenPurchaseLists(
+      (open) => {
+        setLists(open);
+        setListId((prev) => (prev && open.some((list) => list.id === prev) ? prev : open[0]?.id || ''));
+        setReady(true);
+      },
+      () => setReady(true)
+    );
+  }, []);
+
+  useEffect(() => {
+    if (!listId) {
+      setItems([]);
+      return;
+    }
+    return subscribePurchaseListItems(listId, setItems);
+  }, [listId]);
+
+  const vendors = (vendorsQuery.data || []).filter((vendor) => vendor.isActive !== false);
+  const vendorOptions = useMemo(
+    () => [{ id: ADD_VENDOR_ID, vendorName: '+ Add vendor' } as Vendor, ...vendors],
+    [vendors]
+  );
+  const active = lists.find((list) => list.id === listId) || null;
+  const remaining = items.filter(itemIsRemaining);
+  const buying = items.filter((item) => itemRemainingNeed(item) > 0 && !itemIsRemaining(item));
+  const found = items.reduce((sum, item) => sum + Math.max(0, Math.floor(item.foundQty || 0)), 0);
+  const need = items.reduce((sum, item) => sum + Math.max(0, Math.floor(item.totalQty || 0)), 0);
+  const recent = [...items]
+    .filter((item) => (item.vendorAttempts || []).length > 0 || item.foundQty != null)
+    .sort((a, b) => (b.vendorAttempts?.length || 0) - (a.vendorAttempts?.length || 0))
+    .slice(0, 12);
+
+  const assign = async (item: PurchaseListItem) => {
+    const vendor = vendorPick[item.id];
+    if (!listId || !vendor || vendor.id === ADD_VENDOR_ID) {
+      await alert('Choose a vendor for this remaining item.', { severity: 'warning' });
+      return;
+    }
+    setAssigningId(item.id);
+    try {
+      await assignRemainingItemVendor(listId, item, { id: vendor.id, vendorName: vendor.vendorName });
+      setVendorPick((prev) => ({ ...prev, [item.id]: null }));
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : 'Could not assign vendor';
+      await alert(message, { severity: 'error' });
+    } finally {
+      setAssigningId('');
+    }
+  };
+
+  return (
+    <Paper sx={{ p: 2, mb: 2 }}>
+      <Box display="flex" alignItems="center" gap={1} mb={1} flexWrap="wrap">
+        <Chip size="small" color="success" label="Live" />
+        <Typography variant="h6">Purchase activity</Typography>
+        {lists.length > 1 ? (
+          <TextField
+            select
+            size="small"
+            label="Open list"
+            value={listId}
+            onChange={(event) => setListId(event.target.value)}
+            sx={{ minWidth: 220 }}
+            SelectProps={{ native: true }}
+          >
+            {lists.map((list) => (
+              <option key={list.id} value={list.id}>
+                {list.fromDate} → {list.toDate}
+              </option>
+            ))}
+          </TextField>
+        ) : null}
+      </Box>
+      {!ready ? <LinearProgress /> : null}
+      {ready && !active ? (
+        <Typography color="text.secondary">No open purchase list.</Typography>
+      ) : null}
+      {active ? (
+        <>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+            {active.fromDate} → {active.toDate} · {found}/{need} found · {buying.length} with a vendor ·{' '}
+            {remaining.length} remaining
+          </Typography>
+          <Typography variant="subtitle2" sx={{ mt: 1 }}>
+            Remaining
+          </Typography>
+          {remaining.length === 0 ? (
+            <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
+              No leftover items.
+            </Typography>
+          ) : (
+            <Table size="small" sx={{ mb: 2 }}>
+              <TableHead>
+                <TableRow>
+                  <TableCell>Medicine</TableCell>
+                  <TableCell align="right">Left</TableCell>
+                  <TableCell>Tried</TableCell>
+                  <TableCell>Assign vendor</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {remaining.map((item) => (
+                  <TableRow key={item.id}>
+                    <TableCell>
+                      {item.medicineName}
+                      <Typography variant="caption" display="block" color="text.secondary">
+                        {item.manufacturer}
+                      </Typography>
+                    </TableCell>
+                    <TableCell align="right">{itemRemainingNeed(item)}</TableCell>
+                    <TableCell>
+                      {(item.vendorAttempts || []).map((attempt) => attempt.vendorName).join(' → ') || '—'}
+                    </TableCell>
+                    <TableCell>
+                      <Box display="flex" gap={1} alignItems="center">
+                        <Autocomplete
+                          size="small"
+                          sx={{ minWidth: 220 }}
+                          options={vendorOptions}
+                          value={vendorPick[item.id] || null}
+                          getOptionLabel={(option) => option.vendorName || ''}
+                          isOptionEqualToValue={(option, value) => option.id === value.id}
+                          onChange={(_, value) => {
+                            if (value?.id === ADD_VENDOR_ID) {
+                              setPendingItemId(item.id);
+                              setAddVendorOpen(true);
+                              return;
+                            }
+                            setVendorPick((prev) => ({ ...prev, [item.id]: value }));
+                          }}
+                          renderInput={(params) => <TextField {...params} placeholder="Vendor" />}
+                        />
+                        <Button
+                          size="small"
+                          variant="contained"
+                          disabled={assigningId === item.id}
+                          onClick={() => void assign(item)}
+                        >
+                          {assigningId === item.id ? 'Saving…' : 'Assign'}
+                        </Button>
+                      </Box>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          )}
+          <Typography variant="subtitle2">Latest activity</Typography>
+          {recent.length === 0 ? (
+            <Typography variant="body2" color="text.secondary">
+              No purchase updates yet.
+            </Typography>
+          ) : (
+            <Table size="small">
+              <TableHead>
+                <TableRow>
+                  <TableCell>Medicine</TableCell>
+                  <TableCell>Vendor</TableCell>
+                  <TableCell align="right">Found</TableCell>
+                  <TableCell align="right">Left</TableCell>
+                  <TableCell>Status</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {recent.map((item) => {
+                  const last = (item.vendorAttempts || [])[item.vendorAttempts!.length - 1];
+                  return (
+                    <TableRow key={item.id}>
+                      <TableCell>{item.medicineName}</TableCell>
+                      <TableCell>{item.assignedVendorName || last?.vendorName || '—'}</TableCell>
+                      <TableCell align="right">{item.foundQty ?? 0}</TableCell>
+                      <TableCell align="right">{itemRemainingNeed(item)}</TableCell>
+                      <TableCell>
+                        <Chip size="small" label={itemIsRemaining(item) ? 'remaining' : item.status} />
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </>
+      ) : null}
+      <VendorFormDialog
+        open={addVendorOpen}
+        onClose={() => {
+          setAddVendorOpen(false);
+          setPendingItemId('');
+        }}
+        onCreated={(vendor) => {
+          if (pendingItemId) {
+            setVendorPick((prev) => ({ ...prev, [pendingItemId]: vendor }));
+          }
+          setPendingItemId('');
+        }}
+      />
+    </Paper>
+  );
+};
+
 const PurchaseListDetailDialog: React.FC<{
   list: PurchaseList | null;
   onClose: () => void;
@@ -289,11 +517,20 @@ const PurchaseListDetailDialog: React.FC<{
   const { alert } = useAppDialog();
   const [exporting, setExporting] = useState(false);
   const open = Boolean(list);
-  const { data: items, isLoading } = useQuery({
-    queryKey: ['purchaseListItems', list?.id],
-    queryFn: () => getPurchaseListItems(list!.id),
-    enabled: open && Boolean(list?.id),
-  });
+  const [items, setItems] = useState<PurchaseListItem[]>([]);
+  const [isLoading, setIsLoading] = useState(false);
+
+  useEffect(() => {
+    if (!open || !list?.id) {
+      setItems([]);
+      return;
+    }
+    setIsLoading(true);
+    return subscribePurchaseListItems(list.id, (next) => {
+      setItems(next);
+      setIsLoading(false);
+    });
+  }, [open, list?.id]);
 
   const summary = useMemo(() => {
     const rows = items || [];
@@ -396,6 +633,9 @@ const PurchaseListDetailDialog: React.FC<{
                           (item.deals || []).map((deal) => (
                             <Typography key={deal.priority} variant="caption" display="block">
                               {deal.priority} {deal.vendorName}
+                              {item.assignedVendorName && item.assignedVendorName === deal.vendorName
+                                ? ' · current'
+                                : ''}
                               {deal.preference ? ` · pref ${deal.preference}` : ''}
                               {deal.effectiveRate != null ? ` · ₹${deal.effectiveRate}` : ''}
                               {deal.scheme ? ` · ${deal.scheme}` : ''} · qty {deal.stockQty}
