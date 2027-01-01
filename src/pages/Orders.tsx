@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box,
   Typography,
@@ -38,6 +38,7 @@ import {
   Download,
   CloudSync,
   Publish,
+  UploadFile,
   LocalShipping,
   CheckCircle,
   MergeType,
@@ -65,7 +66,9 @@ import { format } from 'date-fns';
 import { auth } from '../services/firebase';
 import { Loading } from '../components/Loading';
 import { Link as RouterLink, useNavigate } from 'react-router-dom';
-import { exportPendingOrdersByStore, exportPendingOrdersProductSummary, exportSelectedOrderStores, formatTownDistrict } from '../utils/export';
+import { buildPendingOrdersProductSummaryRows, exportPendingOrdersByStore, exportPendingOrdersProductSummary, exportSelectedOrderStores, formatTownDistrict } from '../utils/export';
+import { parseProductSummaryExcel } from '../utils/productSummaryExcel';
+import { applyProductSummaryExcelVendors, submitProductSummaryVendorPlan } from '../services/productSummaryPlan';
 import { ORDER_CANCEL_REASONS } from '../constants/orderCancelReasons';
 import { isAwaitingFulfillmentStatus, isCancelledOrderStatus } from '../utils/orderStatus';
 import { publishPurchaseList } from '../services/purchaseLists';
@@ -190,7 +193,9 @@ export const OrdersPage: React.FC = () => {
   const [rowsPerPage, setRowsPerPage] = useState<number>(viewInit.rowsPerPage);
   const [isExporting, setIsExporting] = useState(false);
   const [isExportingProductSummary, setIsExportingProductSummary] = useState(false);
+  const [isUploadingProductSummary, setIsUploadingProductSummary] = useState(false);
   const [isPublishingPurchaseList, setIsPublishingPurchaseList] = useState(false);
+  const productSummaryUploadRef = useRef<HTMLInputElement | null>(null);
   const [typesenseDisabled, setTypesenseDisabled] = useState(false);
   const [reindexing, setReindexing] = useState(false);
   const [reindexMessage, setReindexMessage] = useState<string | null>(null);
@@ -220,8 +225,8 @@ export const OrdersPage: React.FC = () => {
     open: false,
     fromDateTime: '',
     toDateTime: '',
-    markPickedUp: false,
-    includePickedUp: false,
+    markPickedUp: true,
+    includePickedUp: true,
   });
 
   const { sortKey, sortDirection, requestSort } = useTableSort(
@@ -1078,6 +1083,20 @@ export const OrdersPage: React.FC = () => {
     }
   };
 
+  const loadProductSummaryOrders = async (range: { startMs: number; endMs: number }) => {
+    const ordersInRange = await getOrdersInRange(range.startMs, range.endMs);
+    const pendingInRange = ordersInRange.filter(
+      (o) => o.status === 'Pending' && matchesSellingFirmFilter(o.sellingFirmId, firmFilter)
+    );
+    const pickedUpInRange = ordersInRange.filter(
+      (o) => o.status === 'Picked up' && matchesSellingFirmFilter(o.sellingFirmId, firmFilter)
+    );
+    const exportOrders = productSummaryDialog.includePickedUp
+      ? [...pendingInRange, ...pickedUpInRange]
+      : pendingInRange;
+    return { pendingInRange, exportOrders };
+  };
+
   const handleExportPendingProductSummary = async () => {
     const { fromDateTime, toDateTime } = productSummaryDialog;
     const range = await parseExportDateTimeRange(fromDateTime, toDateTime);
@@ -1085,16 +1104,7 @@ export const OrdersPage: React.FC = () => {
 
     setIsExportingProductSummary(true);
     try {
-      const ordersInRange = await getOrdersInRange(range.startMs, range.endMs);
-      const pendingInRange = ordersInRange.filter(
-        (o) => o.status === 'Pending' && matchesSellingFirmFilter(o.sellingFirmId, firmFilter)
-      );
-      const pickedUpInRange = ordersInRange.filter(
-        (o) => o.status === 'Picked up' && matchesSellingFirmFilter(o.sellingFirmId, firmFilter)
-      );
-      const exportOrders = productSummaryDialog.includePickedUp
-        ? [...pendingInRange, ...pickedUpInRange]
-        : pendingInRange;
+      const { pendingInRange, exportOrders } = await loadProductSummaryOrders(range);
 
       if (exportOrders.length === 0) {
         await alert(
@@ -1135,6 +1145,88 @@ export const OrdersPage: React.FC = () => {
       await alert(`Failed to export: ${message}`, { severity: 'error' });
     } finally {
       setIsExportingProductSummary(false);
+    }
+  };
+
+  const handleUploadProductSummary = async (file: File | undefined) => {
+    if (!file) return;
+    const { fromDateTime, toDateTime } = productSummaryDialog;
+    const range = await parseExportDateTimeRange(fromDateTime, toDateTime);
+    if (!range) return;
+
+    const uid = auth.currentUser?.uid;
+    if (!uid) {
+      await alert('Sign in required to upload the purchase plan', { severity: 'warning' });
+      return;
+    }
+
+    setIsUploadingProductSummary(true);
+    try {
+      const excelRows = parseProductSummaryExcel(await file.arrayBuffer());
+      if (excelRows.length === 0) {
+        await alert('No product rows found in the Excel file', { severity: 'warning' });
+        return;
+      }
+
+      const { pendingInRange, exportOrders } = await loadProductSummaryOrders(range);
+      if (exportOrders.length === 0) {
+        await alert(
+          productSummaryDialog.includePickedUp
+            ? 'No pending or picked up orders found in the selected date & time range'
+            : 'No pending orders found in the selected date & time range',
+          { severity: 'warning' }
+        );
+        return;
+      }
+      if (pendingInRange.length > 0 && !productSummaryDialog.markPickedUp) {
+        await alert(
+          'Purchase app shows picked up orders only. Turn on “Mark these pending orders as Picked up” to publish this summary.',
+          { severity: 'warning' }
+        );
+        return;
+      }
+
+      const summaryRows = await buildPendingOrdersProductSummaryRows(exportOrders);
+      const planned = await applyProductSummaryExcelVendors(summaryRows, excelRows);
+      if (planned.matched === 0) {
+        await alert(
+          'None of the Excel rows matched products in the selected date range. Check Product ID and Medicine Name.',
+          { severity: 'warning' }
+        );
+        return;
+      }
+
+      let marked = 0;
+      if (productSummaryDialog.markPickedUp && pendingInRange.length > 0) {
+        marked = await markOrdersPickedUp(
+          pendingInRange.map((order) => order.id),
+          uid
+        );
+        await refreshOrderLists();
+      }
+
+      const result = await submitProductSummaryVendorPlan({
+        rows: planned.rows,
+        fromDate: fromDateTime.slice(0, 10),
+        toDate: toDateTime.slice(0, 10),
+        createdBy: uid,
+      });
+
+      setProductSummaryDialog((prev) => ({ ...prev, open: false }));
+      await alert(
+        `Uploaded P1–P5 for ${planned.matched} product(s) to the purchase app` +
+          (result.created ? ` (${result.created} new lines)` : '') +
+          (result.skippedComplete ? `. ${result.skippedComplete} fully purchased line(s) left unchanged.` : '.') +
+          (planned.unmatchedExcel ? ` ${planned.unmatchedExcel} Excel row(s) did not match.` : '') +
+          (marked ? ` ${marked} pending order(s) marked as Picked up.` : ''),
+        { severity: 'success' }
+      );
+    } catch (error: unknown) {
+      console.error('Error uploading product summary:', error);
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      await alert(`Failed to upload: ${message}`, { severity: 'error' });
+    } finally {
+      setIsUploadingProductSummary(false);
     }
   };
 
@@ -1383,7 +1475,7 @@ export const OrdersPage: React.FC = () => {
                 ...getDefaultNoonToNoonRangeIST(),
               })
             }
-            disabled={isExporting || isExportingProductSummary}
+            disabled={isExporting || isExportingProductSummary || isUploadingProductSummary}
           >
             {isExporting ? 'Exporting…' : 'Pending'}
           </Button>
@@ -1394,9 +1486,14 @@ export const OrdersPage: React.FC = () => {
                 size="small"
                 startIcon={<Download fontSize="small" />}
                 onClick={() =>
-                  navigate(`/orders/product-summary?firm=${encodeURIComponent(firmFilter)}`)
+                  setProductSummaryDialog({
+                    open: true,
+                    ...getDefaultNoonToNoonRangeIST(),
+                    markPickedUp: true,
+                    includePickedUp: true,
+                  })
                 }
-                disabled={isExporting || isExportingProductSummary}
+                disabled={isExporting || isExportingProductSummary || isUploadingProductSummary}
               >
                 {isExportingProductSummary ? 'Exporting…' : 'Summary'}
               </Button>
@@ -1995,6 +2092,7 @@ export const OrdersPage: React.FC = () => {
         open={productSummaryDialog.open}
         onClose={() =>
           !isExportingProductSummary &&
+          !isUploadingProductSummary &&
           !isPublishingPurchaseList &&
           setProductSummaryDialog((prev) => ({ ...prev, open: false }))
         }
@@ -2002,11 +2100,23 @@ export const OrdersPage: React.FC = () => {
         <DialogTitle>Product Summary</DialogTitle>
         <DialogContent>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            Choose the order date &amp; time range for Excel download (IST; defaults to one day from
-            12:00 to 12:00). Publish uses net remaining need for the selected To calendar date
-            (subtracts quantities already found by the Purchase Officer). Open lists are superseded.
-            Scheduled auto-publish runs daily at 12:00 and 15:00 IST.
+            Choose the order date &amp; time range (IST; defaults to one day from 12:00 to 12:00).
+            Download the Excel, edit P1–P5 vendor names, then upload the sheet so the purchase app
+            follows those vendors. Fully purchased lines stay complete. Publish uses net remaining
+            need for the selected To calendar date. Scheduled auto-publish runs daily at 12:00 and
+            15:00 IST.
           </Typography>
+          <input
+            ref={productSummaryUploadRef}
+            hidden
+            type="file"
+            accept=".xlsx,.xls"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              void handleUploadProductSummary(file);
+            }}
+          />
           <Box display="flex" gap={2} flexWrap="wrap" sx={{ pt: 1 }}>
             <IstDateTimeField
               label="From"
@@ -2014,7 +2124,7 @@ export const OrdersPage: React.FC = () => {
               onChange={(fromDateTime) =>
                 setProductSummaryDialog((prev) => ({ ...prev, fromDateTime }))
               }
-              disabled={isExportingProductSummary || isPublishingPurchaseList}
+              disabled={isExportingProductSummary || isUploadingProductSummary || isPublishingPurchaseList}
               sx={{ width: 250 }}
             />
             <IstDateTimeField
@@ -2023,7 +2133,7 @@ export const OrdersPage: React.FC = () => {
               onChange={(toDateTime) =>
                 setProductSummaryDialog((prev) => ({ ...prev, toDateTime }))
               }
-              disabled={isExportingProductSummary || isPublishingPurchaseList}
+              disabled={isExportingProductSummary || isUploadingProductSummary || isPublishingPurchaseList}
               sx={{ width: 250 }}
             />
           </Box>
@@ -2035,7 +2145,7 @@ export const OrdersPage: React.FC = () => {
                 onChange={(event) =>
                   setProductSummaryDialog((prev) => ({ ...prev, markPickedUp: event.target.checked }))
                 }
-                disabled={isExportingProductSummary || isPublishingPurchaseList}
+                disabled={isExportingProductSummary || isUploadingProductSummary || isPublishingPurchaseList}
               />
             }
             label="Mark these pending orders as Picked up"
@@ -2051,7 +2161,7 @@ export const OrdersPage: React.FC = () => {
                     includePickedUp: event.target.checked,
                   }))
                 }
-                disabled={isExportingProductSummary || isPublishingPurchaseList}
+                disabled={isExportingProductSummary || isUploadingProductSummary || isPublishingPurchaseList}
               />
             }
             label="Include items from orders already picked up"
@@ -2060,7 +2170,7 @@ export const OrdersPage: React.FC = () => {
         <DialogActions sx={{ flexWrap: 'wrap', gap: 1 }}>
           <Button
             onClick={() => setProductSummaryDialog((prev) => ({ ...prev, open: false }))}
-            disabled={isExportingProductSummary || isPublishingPurchaseList}
+            disabled={isExportingProductSummary || isUploadingProductSummary || isPublishingPurchaseList}
           >
             Cancel
           </Button>
@@ -2070,6 +2180,7 @@ export const OrdersPage: React.FC = () => {
             onClick={() => void handleExportPendingProductSummary()}
             disabled={
               isExportingProductSummary ||
+              isUploadingProductSummary ||
               isPublishingPurchaseList ||
               !productSummaryDialog.fromDateTime ||
               !productSummaryDialog.toDateTime
@@ -2079,10 +2190,25 @@ export const OrdersPage: React.FC = () => {
           </Button>
           <Button
             variant="contained"
+            startIcon={<UploadFile />}
+            onClick={() => productSummaryUploadRef.current?.click()}
+            disabled={
+              isExportingProductSummary ||
+              isUploadingProductSummary ||
+              isPublishingPurchaseList ||
+              !productSummaryDialog.fromDateTime ||
+              !productSummaryDialog.toDateTime
+            }
+          >
+            {isUploadingProductSummary ? 'Uploading...' : 'Upload Excel'}
+          </Button>
+          <Button
+            variant="outlined"
             startIcon={<Publish />}
             onClick={() => void handlePublishPurchaseList()}
             disabled={
               isExportingProductSummary ||
+              isUploadingProductSummary ||
               isPublishingPurchaseList ||
               !productSummaryDialog.fromDateTime ||
               !productSummaryDialog.toDateTime
