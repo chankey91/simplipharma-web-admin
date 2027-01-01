@@ -19,6 +19,7 @@ import {
   type VendorSuggestion,
 } from './vendorLastPurchase';
 import { formatPurchaseSchemeLabel } from './purchaseSchemeLabel';
+import { overlayOpenPurchaseListVendors } from '../services/productSummaryPlan';
 
 function resolvePackaging(med?: { unit?: string; description?: string } | null): string {
   let packaging = med?.unit?.trim();
@@ -601,7 +602,7 @@ export const exportPendingOrdersProductSummary = async (
     return;
   }
 
-  const rows = await buildPendingOrdersProductSummaryRows(orders);
+  const rows = await overlayOpenPurchaseListVendors(await buildPendingOrdersProductSummaryRows(orders));
   await exportProductSummaryRows(rows, filename);
 };
 
